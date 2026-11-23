@@ -314,4 +314,5 @@ impl ColorsParser for SeparateColorsParser {
 }
 
 #[cfg(test)]
+#[path = "../../../../dev/colors/parsers/separate/tests.rs"]
 mod tests;

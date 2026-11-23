@@ -1,0 +1,102 @@
+# dev/
+
+Code for unit tests, the stats module and the environment
+reader for tunables. Nothing here is compiled into a normal release build.
+
+## Layout
+
+```text
+dev/
+├── README.md                this file
+├── check_layout.py          the layout check
+├── config/tunables.rs       environment reader for tunables (only with --features tunables)
+├── stats/                   the real stats module of ggcat-logging (only with detailed-stats)
+└── <crate dir>/<module path>/
+    ├── <name>.rs            a module's tests (usually `tests.rs`), or
+    └── <name>/mod.rs        the same, when the tests have child modules (beside mod.rs)
+```
+
+The path under `dev/` mirrors the path under `crates/`, with `src/` dropped:
+
+| Source file | Its tests |
+|---|---|
+| `crates/io/src/varint.rs` | `dev/io/varint/tests.rs` |
+| `crates/io/src/memstorage/memvarint.rs` | `dev/io/memstorage/memvarint/tests.rs` |
+| `crates/hashes/src/lib.rs` | `dev/hashes/tests.rs` |
+| `crates/x/src/a/mod.rs` | `dev/x/a/tests.rs` |
+
+`<crate dir>` is the folder name under `crates/` (for example `simd-accel`), not the package name.
+
+## Hooks
+
+A source file keeps its tests attached with one hook, at file level:
+
+```rust
+#[cfg(test)]
+#[path = "../../../dev/io/varint/tests.rs"]
+mod tests;
+```
+
+- The number of `../` is the depth of the source file's folder below the repository root
+  (`crates/io/src/` is three levels deep).
+- The tests stay a child module, so `use super::*;` and private fields work as before. Keep the
+  module's name and visibility (`pub(crate) mod tests` when other modules import it).
+- Never put a hook inside an inline `mod m { ... }`: rustc then resolves the path through a folder
+  `<file stem>/m/` that does not exist.
+- A file loaded through `#[path]` resolves its own `mod child;` next to itself, as a `mod.rs` does.
+  Tests with child modules therefore live in `<name>/mod.rs`, with the children beside it.
+- Test-only helper methods go in an `impl` block in the test file, not in the source file.
+
+When test-only code must live inside a function body (fields that record what happened), give the
+struct a `probe: Probe` field. The owning module declares
+`#[cfg(not(test))] #[derive(Default)] struct Probe;` with empty `#[inline(always)]` methods, and
+`#[cfg(test)] use tests::Probe;`. The test file defines the real `Probe`. Each site is then one
+line, such as `self.probe.record_group(&group)`. Shorter test-only lines may stay inline under
+`#[cfg(test)]`.
+
+## Tunables
+
+Settings live in the `tunables!` block of `crates/config/src/lib.rs`:
+
+```rust
+tunables! {
+    /// Doc comment.
+    #[min = 1]
+    #[max = 16]
+    pub const MAX_BUCKETS_COUNT_LOG: usize = 13;
+}
+```
+
+- Optional attributes, in this order: `#[min = v]`, `#[max = v]`, `#[env = "NAME"]` (the variable
+  is `GGCAT_<NAME>` otherwise).
+- Read a tunable as `*config::NAME`. In a normal build it is a constant; with
+  `--features tunables` it is read from the environment once per process.
+- A constant can be a tunable only if it is a setting (not an identifier or a format bit), it has a
+  use, and no use needs a compile-time value (array lengths, const generics, other constants'
+  initializers). Read tunables in constructors and `from_config` functions, not in hot loops.
+- Bounds between tunables go in `check_tunables()` in the same file.
+- Variables read only by tests use the prefix `GGCAT_TEST_`. Any other unknown `GGCAT_*` variable
+  is reported as a startup warning.
+
+## Stats
+
+- `stats!(...)` statements compile to nothing without the `detailed-stats` feature. Use them for
+  process-wide records.
+- Per-instance counters in hot code use `if ggcat_logging::STATS { ... }` (added in step 4 of
+  `plans/dev-layout.md`), which is type-checked in every build.
+
+## Commands
+
+All from the repository root.
+
+```sh
+cargo test --workspace                                   # all tests
+cargo test --workspace --features ggcat-api/tunables --lib -- tunables_env   # tunables parser tests
+cargo build --release --features detailed-stats -p ggcat_cmdline            # stats build
+cargo build --release --features tunables -p ggcat_cmdline                  # sweep build
+GGCAT_MIN_AVERAGE_CAP=6000 target/release/ggcat build ...                   # one sweep point
+python3 dev/check_layout.py                              # layout check, before reporting work done
+```
+
+A sweep build logs `Settings mode: tunables` and each override with its default. Confirm a sweep's
+winning value with a normal build in which the constant is edited.

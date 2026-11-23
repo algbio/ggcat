@@ -42,6 +42,7 @@ impl BypassPolicy {
     }
 
     /// Bypasses at the first opportunity, for tests.
+    #[cfg(test)]
     pub fn always() -> Self {
         Self {
             min_collapse_percent: 101,

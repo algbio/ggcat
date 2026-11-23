@@ -258,12 +258,5 @@ impl HashFunctionFactory for CanonicalNtHashIteratorFactory {
 // }
 
 #[cfg(test)]
-mod tests {
-    use crate::cn_nthash::CanonicalNtHashIteratorFactory;
-    use crate::tests::test_hash_function;
-
-    #[test]
-    fn cn_nthash_test() {
-        test_hash_function::<CanonicalNtHashIteratorFactory>(&(32..512).collect::<Vec<_>>(), true);
-    }
-}
+#[path = "../../../dev/hashes/cn_nthash/tests.rs"]
+mod tests;

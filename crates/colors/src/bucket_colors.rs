@@ -701,4 +701,5 @@ impl ColorAccumulator {
 }
 
 #[cfg(test)]
+#[path = "../../../dev/colors/bucket_colors/tests.rs"]
 mod tests;
