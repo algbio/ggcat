@@ -6,7 +6,7 @@ edition = "2024"
 
 
 # Common libraries
-parallel-processor = "0.3.2"
+parallel-processor = "0.3.4"
 parking_lot = "0.12.5"
 
 [features]
