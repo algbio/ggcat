@@ -22,7 +22,7 @@ impl ColorsManager for ColorBundleMultifileBuilding {
             *color as u64,
             colors_count,
             buckets_count_log,
-            COLORS_SINGLE_BATCH_SIZE,
+            *COLORS_SINGLE_BATCH_SIZE,
         )
     }
 

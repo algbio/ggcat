@@ -116,7 +116,7 @@ impl<SI: ColorsSerializerTrait> ColorsSerializer<SI> {
 
         let (serializer, checkpoint_tracker) = SI::new(
             color_processor,
-            COLORS_SINGLE_BATCH_SIZE as usize,
+            *COLORS_SINGLE_BATCH_SIZE as usize,
             colors_count,
         );
 

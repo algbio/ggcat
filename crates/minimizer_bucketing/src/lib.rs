@@ -802,7 +802,7 @@ impl GenericMinimizerBucketing {
         // fixed budget however many buckets there are.
         let dedup_memory = deduplicator_memory(
             uncompacted_buckets.get_buckets_count().total_buckets_count,
-            MINIMIZER_DEDUPLICATION_MEMORY,
+            *MINIMIZER_DEDUPLICATION_MEMORY,
         );
         let deduplicators: Arc<Deduplicators<MultipleData, Executor>> = Arc::new(
             (0..uncompacted_buckets.get_buckets_count().total_buckets_count)
@@ -866,10 +866,10 @@ impl GenericMinimizerBucketing {
                 copyback_size: partial_read_copyback,
                 min_seqlen: k,
                 record_indices: Executor::RECORD_INDICES,
-                bases_capacity: READ_INTERMEDIATE_CHUNKS_SIZE / 4,
+                bases_capacity: *READ_INTERMEDIATE_CHUNKS_SIZE / 4,
                 ident_capacity: DEFAULT_IDENT_CAPACITY,
                 lz_mode,
-                copybacks_min_len: config::COPYBACKS_MIN_LEN_PER_K * k as u32,
+                copybacks_min_len: *config::COPYBACKS_MIN_LEN_PER_K * k as u32,
                 copy_margin: lz_mode.copy_margin(k, m),
             },
             read_threads_count,

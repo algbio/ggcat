@@ -284,7 +284,9 @@ pub fn run_assembler<MergingHash: HashFunctionFactory, AssemblerColorsManager: C
     }
 
     // Made only now that all the colours are known: their names start the colormap's file.
-    let colormap_threads_count = (threads_count / 2).max(1).min(MAX_COLORMAP_WRITING_THREADS);
+    let colormap_threads_count = (threads_count / 2)
+        .max(1)
+        .min(*MAX_COLORMAP_WRITING_THREADS);
     let global_colors_table = Arc::new(
         AssemblerColorsManager::ColorsMergeManagerType::create_colors_table(
             output_file.with_extension("colors.dat"),

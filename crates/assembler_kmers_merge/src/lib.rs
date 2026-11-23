@@ -188,10 +188,10 @@ pub fn kmers_merge<MH: HashFunctionFactory, CX: ColorsManager>(
         .sum::<u64>();
 
     let sequential_partitions_count = BucketsCount::from_power_of_two(
-        (total_input_size / MAX_SUBPARTITION_SIZE)
+        (total_input_size / *MAX_SUBPARTITION_SIZE)
             .next_power_of_two()
-            .max(MIN_SUBPARTITIONS_COUNT)
-            .min(MAX_SUBPARTITIONS_COUNT) as usize,
+            .max(*MIN_SUBPARTITIONS_COUNT)
+            .min(*MAX_SUBPARTITIONS_COUNT) as usize,
         ExtraBuckets::None,
     );
 
@@ -221,8 +221,8 @@ pub fn kmers_merge<MH: HashFunctionFactory, CX: ColorsManager>(
         final_circular_unitigs_file,
         global_resplit_data: Arc::new(MinimizerBucketingCommonData::new(
             k,
-            if k > RESPLITTING_MAX_K_M_DIFFERENCE + 1 {
-                k - RESPLITTING_MAX_K_M_DIFFERENCE
+            if k > *RESPLITTING_MAX_K_M_DIFFERENCE + 1 {
+                k - *RESPLITTING_MAX_K_M_DIFFERENCE
             } else {
                 min(m, 2)
             }, // m
@@ -443,7 +443,7 @@ mod tests {
             MemoryDataSize::from_bytes(
                 (8.0 * (MemoryDataSize::OCTET_GIBIOCTET_FACTOR as f64)) as usize,
             ),
-            FLUSH_QUEUE_FACTOR * threads_count,
+            *FLUSH_QUEUE_FACTOR * threads_count,
             max(1, threads_count / 4),
             32768,
             None,

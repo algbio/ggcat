@@ -441,14 +441,14 @@ fn freeing_compacted_sets_recycles_the_slab() {
 /// `benchmark-results/canonical-color-sets/make_fixture.py` writes:
 ///
 /// ```sh
-/// GGCAT_COLOR_RLE_BENCH_INPUT=/tmp/ggcat-rle-color-sets.bin \
+/// GGCAT_TEST_COLOR_RLE_BENCH_INPUT=/tmp/ggcat-rle-color-sets.bin \
 ///   cargo test --release -p ggcat_colors --lib measure_captured_sets -- --ignored --nocapture
 /// ```
 #[test]
 #[ignore]
 fn measure_captured_sets() {
-    let Ok(path) = std::env::var("GGCAT_COLOR_RLE_BENCH_INPUT") else {
-        eprintln!("set GGCAT_COLOR_RLE_BENCH_INPUT to a captured color-set fixture");
+    let Ok(path) = std::env::var("GGCAT_TEST_COLOR_RLE_BENCH_INPUT") else {
+        eprintln!("set GGCAT_TEST_COLOR_RLE_BENCH_INPUT to a captured color-set fixture");
         return;
     };
     let raw = std::fs::read(&path).unwrap();

@@ -55,7 +55,7 @@ pub fn colormap_reading<CD: ColorsSerializerTrait>(
     ));
 
     let thread_buffers = ScopedThreadLocal::new(move || {
-        BucketsThreadBuffer::new(DEFAULT_PER_CPU_BUFFER_SIZE, &buckets_count)
+        BucketsThreadBuffer::new(*DEFAULT_PER_CPU_BUFFER_SIZE, &buckets_count)
     });
 
     // Try to build a color deserializer to check colormap correctness
@@ -157,8 +157,8 @@ pub fn colormap_reading<CD: ColorsSerializerTrait>(
             //     temp_encoded_buffer
             // );
 
-            let rounded_queries_count =
-                (queries_count + 1).nq_div_ceil(QUERIES_COUNT_MIN_BATCH) * QUERIES_COUNT_MIN_BATCH;
+            let rounded_queries_count = (queries_count + 1).nq_div_ceil(*QUERIES_COUNT_MIN_BATCH)
+                * *QUERIES_COUNT_MIN_BATCH;
 
             let get_query_bucket = |query_index: u64| {
                 ((query_index - 1) * (buckets_count.total_buckets_count as u64)

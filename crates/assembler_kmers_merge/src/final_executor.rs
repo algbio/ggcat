@@ -57,7 +57,7 @@ pub struct ParallelKmersMergeFinalExecutor<MH: HashFunctionFactory, CX: ColorsMa
 impl<MH: HashFunctionFactory, CX: ColorsManager> ParallelKmersMergeFinalExecutor<MH, CX> {
     pub fn new(global_data: &GlobalMergeData<CX>) -> Self {
         let unitigs_out_buffer = BucketsThreadBuffer::new(
-            DEFAULT_PER_CPU_BUFFER_SIZE,
+            *DEFAULT_PER_CPU_BUFFER_SIZE,
             &global_data.sequential_partitions_count,
         );
 

@@ -103,7 +103,7 @@ pub fn build_maximal_unitigs_links<MH: HashFunctionFactory, CX: ColorsManager>(
                         MaximalHashEntrySerializer<MH::HashTypeUnextendable>,
                     >::new(
                         &maximal_unitigs_extremities_hashes_buckets,
-                        BucketsThreadBuffer::new(DEFAULT_PER_CPU_BUFFER_SIZE, &buckets_count),
+                        BucketsThreadBuffer::new(*DEFAULT_PER_CPU_BUFFER_SIZE, &buckets_count),
                         (),
                     );
 
@@ -250,7 +250,7 @@ pub fn build_maximal_unitigs_links<MH: HashFunctionFactory, CX: ColorsManager>(
         ));
 
         let buckets_thread_buffers = ScopedThreadLocal::new(move || {
-            BucketsThreadBuffer::new(DEFAULT_PER_CPU_BUFFER_SIZE, &buckets_count)
+            BucketsThreadBuffer::new(*DEFAULT_PER_CPU_BUFFER_SIZE, &buckets_count)
         });
 
         step_1_hash_files.par_iter().for_each(|input| {

@@ -261,7 +261,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager> KmersTransformExecutorFactory
 
     fn new_final_executor(global_data: &Arc<Self::GlobalExtraData>) -> Self::FinalExecutorType {
         let counters_buffers = BucketsThreadBuffer::new(
-            DEFAULT_PER_CPU_BUFFER_SIZE,
+            *DEFAULT_PER_CPU_BUFFER_SIZE,
             global_data.counters_buckets.get_buckets_count(),
         );
 
@@ -510,8 +510,8 @@ pub fn parallel_kmers_counting<
         counters_buckets,
         global_resplit_data: Arc::new(MinimizerBucketingCommonData::new(
             k,
-            if k > RESPLITTING_MAX_K_M_DIFFERENCE + 1 {
-                k - RESPLITTING_MAX_K_M_DIFFERENCE
+            if k > *RESPLITTING_MAX_K_M_DIFFERENCE + 1 {
+                k - *RESPLITTING_MAX_K_M_DIFFERENCE
             } else {
                 min(m, 2)
             }, // m

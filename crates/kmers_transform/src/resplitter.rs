@@ -116,7 +116,7 @@ impl<F: KmersTransformExecutorFactory> KmersTransformResplitter<F> {
 
         // Each part has a fixed overhead, avoid splitting small buckets
         let parts_count = parts_count
-            .min((total_size / MIN_RESPLIT_PART_SIZE) as usize)
+            .min((total_size / *MIN_RESPLIT_PART_SIZE) as usize)
             .min(single_chunks.len() + multi_chunks.len())
             .max(1);
 
@@ -281,7 +281,7 @@ impl<F: KmersTransformExecutorFactory> KmersTransformResplitter<F> {
             >,
         >::new(
             &buckets,
-            BucketsThreadBuffer::new(DEFAULT_PER_CPU_BUFFER_SIZE, &shared.subsplit_buckets_count),
+            BucketsThreadBuffer::new(*DEFAULT_PER_CPU_BUFFER_SIZE, &shared.subsplit_buckets_count),
             global_context.k,
         );
 

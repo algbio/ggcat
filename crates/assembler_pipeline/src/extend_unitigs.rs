@@ -183,7 +183,7 @@ fn find_best_orientation_and_flags<MH: HashFunctionFactory>(
             (other_extremity_data, true, false)
         } else {
             let change_extremity = if only_random
-                || global_data.hashmap_size.load(Ordering::Relaxed) >= MAX_EXTREMITIES_HASHMAP_SIZE
+                || global_data.hashmap_size.load(Ordering::Relaxed) >= *MAX_EXTREMITIES_HASHMAP_SIZE
             {
                 fast_rand.get_randbool()
             } else {
@@ -430,7 +430,7 @@ pub fn extend_unitigs<MH: HashFunctionFactory, CX: ColorsManager>(
     ));
 
     let additional_buckets_buffers = ScopedThreadLocal::new(move || {
-        BucketsThreadBuffer::new(DEFAULT_PER_CPU_BUFFER_SIZE, &input_buckets_count)
+        BucketsThreadBuffer::new(*DEFAULT_PER_CPU_BUFFER_SIZE, &input_buckets_count)
         // FuzzyBuckets::<usize>::new(DEFAULT_COMPACTION_MAP_SUBBUCKET_ELEMENTS)
     });
 
@@ -482,16 +482,16 @@ pub fn extend_unitigs<MH: HashFunctionFactory, CX: ColorsManager>(
         let subpartitions_count = ((MemoryFs::get_file_size(&unitigs_bucket.path).unwrap()
             + MemoryFs::get_file_size(&additional_bucket_path).unwrap())
             as usize
-            / MAX_SUBSUBPARTITION_SIZE)
+            / *MAX_SUBSUBPARTITION_SIZE)
             .max(min_subpartitions)
-            .min(MAX_SUBPARTITIONS_COUNT as usize);
+            .min(*MAX_SUBPARTITIONS_COUNT as usize);
         let mut subpartitions_count = BucketsCount::from_power_of_two(
             subpartitions_count.next_power_of_two(),
             ExtraBuckets::None,
         );
 
         let subpartition_buffers = ScopedThreadLocal::new(move || {
-            BucketsThreadBuffer::new(DEFAULT_PER_CPU_BUFFER_SIZE, &subpartitions_count)
+            BucketsThreadBuffer::new(*DEFAULT_PER_CPU_BUFFER_SIZE, &subpartitions_count)
             // FuzzyBuckets::<usize>::new(DEFAULT_COMPACTION_MAP_SUBBUCKET_ELEMENTS)
         });
 
@@ -970,7 +970,7 @@ pub fn extend_unitigs<MH: HashFunctionFactory, CX: ColorsManager>(
 
             subloop_index += 1;
 
-            let do_logging = if log_timer.elapsed() > MINIMUM_LOG_DELTA_TIME {
+            let do_logging = if log_timer.elapsed() > *MINIMUM_LOG_DELTA_TIME {
                 log_timer = Instant::now();
                 true
             } else {
@@ -1023,9 +1023,9 @@ pub fn extend_unitigs<MH: HashFunctionFactory, CX: ColorsManager>(
                 .sum::<usize>();
 
             subpartitions_count = BucketsCount::from_power_of_two(
-                (next_subpartitions_size / MAX_SUBSUBPARTITION_SIZE)
+                (next_subpartitions_size / *MAX_SUBSUBPARTITION_SIZE)
                     .max(min_subpartitions)
-                    .min(MAX_SUBPARTITIONS_COUNT as usize)
+                    .min(*MAX_SUBPARTITIONS_COUNT as usize)
                     .next_power_of_two(),
                 ExtraBuckets::None,
             );

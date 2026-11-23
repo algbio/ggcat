@@ -197,7 +197,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager>
         // while non-resplitted buckets are always sorted (the large ones are resplitted instead).
         map_packet.is_outlier = map_packet.is_resplitted
             && sequences_count
-                > MAX_RESPLIT_SUBBUCKET_AVERAGE_MULTIPLIER * map_packet.average_sequences;
+                > *MAX_RESPLIT_SUBBUCKET_AVERAGE_MULTIPLIER * map_packet.average_sequences;
 
         if map_packet.is_duplicate || map_packet.is_outlier {
             process_reads_callback(

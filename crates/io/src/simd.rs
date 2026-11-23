@@ -56,8 +56,8 @@ pub struct SimdSequencesReader {
 pub fn pipeline_copybacks_settings() -> CopybacksSettings {
     CopybacksSettings {
         min_len: 1,
-        hard_min_len: config::COPYBACKS_HARD_MIN_LEN,
-        min_compression_ratio: config::COPYBACKS_MIN_COMPRESSION_RATIO,
+        hard_min_len: *config::COPYBACKS_HARD_MIN_LEN,
+        min_compression_ratio: *config::COPYBACKS_MIN_COMPRESSION_RATIO,
         accepts_file: is_fasta,
     }
 }

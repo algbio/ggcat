@@ -237,7 +237,7 @@ impl<CX: ColorsManager> IndirectSequencesJoiner<CX> {
     pub fn handle_inline_append(&mut self) {
         let joined_sequence_bases_count = self.sequence.bases_count;
         let is_indirect = self.extra_buffer.1.len() > 0;
-        let indirection_threshold = (self.k * 4).max(MAX_INLINE_UNITIG_SIZE);
+        let indirection_threshold = (self.k * 4).max(*MAX_INLINE_UNITIG_SIZE);
 
         let right_size = self.sequence.bases_count - self.indirection_start;
         let splice_start = if is_indirect {
@@ -344,7 +344,7 @@ impl<CX: ColorsManager> IndirectSequencesJoiner<CX> {
                 indirection_start,
                 indirections_range,
             } => {
-                let indirection_threshold = (self.k * 4).max(MAX_INLINE_UNITIG_SIZE);
+                let indirection_threshold = (self.k * 4).max(*MAX_INLINE_UNITIG_SIZE);
 
                 let is_indirect = self.extra_buffer.1.len() > 0;
                 if is_indirect {

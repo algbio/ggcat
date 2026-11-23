@@ -147,7 +147,7 @@ pub fn counters_sorting<CX: ColorsManager>(
 
     let thread_buffers = ScopedThreadLocal::new(move || {
         if CX::COLORS_ENABLED {
-            BucketsThreadBuffer::new(DEFAULT_PER_CPU_BUFFER_SIZE, &buckets_count)
+            BucketsThreadBuffer::new(*DEFAULT_PER_CPU_BUFFER_SIZE, &buckets_count)
         } else {
             BucketsThreadBuffer::EMPTY
         }

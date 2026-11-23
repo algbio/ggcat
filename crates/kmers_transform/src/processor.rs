@@ -126,7 +126,7 @@ impl<F: KmersTransformExecutorFactory> AsyncExecutor for KmersTransformProcessor
                 global_context.total_subbucket_count.load(Ordering::Relaxed);
 
             let average_sequences =
-                (total_subbucket_sequences / total_subbucket_count).max(MIN_AVERAGE_CAP);
+                (total_subbucket_sequences / total_subbucket_count).max(*MIN_AVERAGE_CAP);
 
             map_processor.process_group_start(
                 packet,

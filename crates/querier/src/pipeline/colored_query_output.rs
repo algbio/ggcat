@@ -109,8 +109,8 @@ pub fn colored_query_output<MH: HashFunctionFactory, CX: ColorsManager>(
     let buckets_count = colored_query_buckets.len();
 
     let max_bucket_queries_count = (((query_kmers_count.len() + 1) as u64)
-        .nq_div_ceil(QUERIES_COUNT_MIN_BATCH)
-        * QUERIES_COUNT_MIN_BATCH) as usize;
+        .nq_div_ceil(*QUERIES_COUNT_MIN_BATCH)
+        * *QUERIES_COUNT_MIN_BATCH) as usize;
 
     static OPS_COUNT: AtomicUsize = AtomicUsize::new(0);
     static COL_COUNT: AtomicUsize = AtomicUsize::new(0);

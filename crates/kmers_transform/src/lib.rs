@@ -349,7 +349,7 @@ impl<F: KmersTransformExecutorFactory> KmersTransform<F> {
             + bucket_subbuckets;
 
         let bucket_sequences_average =
-            (total_subbuckets_sequences / total_subbuckets_count.max(1)).max(MIN_AVERAGE_CAP);
+            (total_subbuckets_sequences / total_subbuckets_count.max(1)).max(*MIN_AVERAGE_CAP);
 
         for splitted_bucket in splitted_buckets.into_iter() {
             let Some(splitted_bucket) = splitted_bucket else {
@@ -360,9 +360,9 @@ impl<F: KmersTransformExecutorFactory> KmersTransform<F> {
                 continue;
             };
 
-            let is_outlier = splitted_bucket.sequences_count > MIN_RESPLIT_SEQUENCES
+            let is_outlier = splitted_bucket.sequences_count > *MIN_RESPLIT_SEQUENCES
                 && splitted_bucket.sequences_count
-                    > bucket_sequences_average * MAX_SUBBUCKET_AVERAGE_MULTIPLIER;
+                    > bucket_sequences_average * *MAX_SUBBUCKET_AVERAGE_MULTIPLIER;
 
             // Add the sub-bucket job
             compute_thread_pool_handle.create_new_address_with_limit(
@@ -374,8 +374,8 @@ impl<F: KmersTransformExecutorFactory> KmersTransform<F> {
                         let subbuckets_count = (splitted_bucket.sequences_count
                             / bucket_sequences_average)
                             .next_power_of_two()
-                            .max(MIN_RESPLIT_BUCKETS_COUNT)
-                            .min(MAX_RESPLIT_BUCKETS_COUNT);
+                            .max(*MIN_RESPLIT_BUCKETS_COUNT)
+                            .min(*MAX_RESPLIT_BUCKETS_COUNT);
 
                         info!(
                             "Resplitted bucket in {} sub-buckets (average sequences per bucket: {})!",
@@ -417,7 +417,7 @@ impl<F: KmersTransformExecutorFactory> KmersTransform<F> {
             None => return false,
             Some(x) => x,
         };
-        if last_info_log.elapsed() > MINIMUM_LOG_DELTA_TIME {
+        if last_info_log.elapsed() > *MINIMUM_LOG_DELTA_TIME {
             *last_info_log = Instant::now();
             drop(last_info_log);
 

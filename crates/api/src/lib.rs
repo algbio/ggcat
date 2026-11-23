@@ -169,6 +169,22 @@ impl GGCATInstance {
             ggcat_logging::setup_logging_callback(callback);
         }
 
+        let tunables = config::init_tunables();
+        if tunables.mode != "default" {
+            ggcat_logging::info!("Settings mode: {}", tunables.mode);
+        }
+        for name in &tunables.ignored {
+            ggcat_logging::warn!(
+                "WARNING: {name} is set but ignored: this binary was built without the `tunables` feature"
+            );
+        }
+        for name in &tunables.unknown {
+            ggcat_logging::warn!("WARNING: {name} is set but is not a known GGCAT_* setting");
+        }
+        for (name, value, default) in &tunables.overridden {
+            ggcat_logging::info!("Tunable {name} = {value} (default {default})");
+        }
+
         rayon::ThreadPoolBuilder::new()
             .num_threads(config.total_threads_count)
             .thread_name(|i| format!("rayon-thread-{}", i))
@@ -196,13 +212,13 @@ impl GGCATInstance {
 
         MemoryFs::init(
             requested_memory,
-            config::FLUSH_QUEUE_FACTOR * config.total_threads_count,
+            *config::FLUSH_QUEUE_FACTOR * config.total_threads_count,
             max(1, config.total_threads_count / 4),
             8192,
             if requested_memory.as_bytes() > MINIMUM_GLOBAL_MEMORY.as_bytes() {
                 Some(MemoryAllocationLimits {
-                    max_usage: requested_memory - MEMORY_THRESHOLD_CLEAR_START_OFFSET,
-                    min_fs_usage: MINIMUM_GLOBAL_MEMORY,
+                    max_usage: requested_memory - *MEMORY_THRESHOLD_CLEAR_START_OFFSET,
+                    min_fs_usage: *MINIMUM_GLOBAL_MEMORY,
                 })
             } else {
                 None

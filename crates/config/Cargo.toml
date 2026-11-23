@@ -8,3 +8,7 @@ edition = "2024"
 # Common libraries
 parallel-processor = "0.3.2"
 parking_lot = "0.12.5"
+
+[features]
+# Read the settings in the `tunables!` block from `GGCAT_*` environment variables (development builds).
+tunables = []

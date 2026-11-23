@@ -1880,16 +1880,16 @@ fn minimize(input: &[u8], mut fails: impl FnMut(&[u8]) -> bool, mut tries: usize
 
 /// Random inputs of either format, of every shape [`fuzzed_fasta`] and [`fuzzed_fastq`]
 /// make, through parsers of random settings on every kernel, against a parse a line at a
-/// time. `GGCAT_PARSER_FUZZ_CASES` sets how many (300 by default) and
-/// `GGCAT_PARSER_FUZZ_SEED` where they start: a failure names the seed of its case, and
+/// time. `GGCAT_TEST_PARSER_FUZZ_CASES` sets how many (300 by default) and
+/// `GGCAT_TEST_PARSER_FUZZ_SEED` where they start: a failure names the seed of its case, and
 /// shows its input shortened as far as it still fails.
 #[test]
 fn parsing_matches_a_parse_a_line_at_a_time() {
     let variable = |name: &str, default: u64| {
         std::env::var(name).map_or(default, |value| value.parse().expect(name))
     };
-    let cases = variable("GGCAT_PARSER_FUZZ_CASES", 300);
-    let first = variable("GGCAT_PARSER_FUZZ_SEED", 0);
+    let cases = variable("GGCAT_TEST_PARSER_FUZZ_CASES", 300);
+    let first = variable("GGCAT_TEST_PARSER_FUZZ_SEED", 0);
     for seed in first..first + cases {
         let mut random = Random::new(seed);
         let (format, input) = if random.chance(500) {

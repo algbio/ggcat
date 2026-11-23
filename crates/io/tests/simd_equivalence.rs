@@ -1,12 +1,12 @@
 //! Compares the SIMD sequences reader with the line-based one: on synthetic inputs of every
 //! shape, always; on real inputs, timing both against decoding alone, when asked.
 //!
-//! The real inputs come from `GGCAT_SIMD_COMPARE_INPUTS`, paths separated by whitespace; without
-//! it that test does nothing. `GGCAT_SIMD_COMPARE_THREADS` (1 by default) is how many inputs are
+//! The real inputs come from `GGCAT_TEST_SIMD_COMPARE_INPUTS`, paths separated by whitespace; without
+//! it that test does nothing. `GGCAT_TEST_SIMD_COMPARE_THREADS` (1 by default) is how many inputs are
 //! read at once. Run it in release mode, with its output:
 //!
 //! ```text
-//! GGCAT_SIMD_COMPARE_INPUTS="$(cat inputs.txt)" GGCAT_SIMD_COMPARE_THREADS=8 \
+//! GGCAT_TEST_SIMD_COMPARE_INPUTS="$(cat inputs.txt)" GGCAT_TEST_SIMD_COMPARE_THREADS=8 \
 //!     cargo test --release -p ggcat_io --test simd_equivalence -- --nocapture
 //! ```
 
@@ -252,17 +252,20 @@ fn compare(path: &Path) -> Option<String> {
 
 #[test]
 fn simd_reader_matches_the_line_reader() {
-    let Ok(inputs) = std::env::var("GGCAT_SIMD_COMPARE_INPUTS") else {
-        eprintln!("GGCAT_SIMD_COMPARE_INPUTS is not set: nothing to compare");
+    let Ok(inputs) = std::env::var("GGCAT_TEST_SIMD_COMPARE_INPUTS") else {
+        eprintln!("GGCAT_TEST_SIMD_COMPARE_INPUTS is not set: nothing to compare");
         return;
     };
     let inputs: Vec<&Path> = inputs.split_whitespace().map(Path::new).collect();
-    let threads = std::env::var("GGCAT_SIMD_COMPARE_THREADS").map_or(1, |threads| {
+    let threads = std::env::var("GGCAT_TEST_SIMD_COMPARE_THREADS").map_or(1, |threads| {
         threads
             .parse()
-            .expect("GGCAT_SIMD_COMPARE_THREADS is not a number")
+            .expect("GGCAT_TEST_SIMD_COMPARE_THREADS is not a number")
     });
-    assert!(threads > 0, "GGCAT_SIMD_COMPARE_THREADS must be at least 1");
+    assert!(
+        threads > 0,
+        "GGCAT_TEST_SIMD_COMPARE_THREADS must be at least 1"
+    );
 
     // One pass over every input after the other, so that with several threads each input is
     // read under the load of the others reading the same way.
@@ -520,13 +523,13 @@ fn tar(members: &[(String, Vec<u8>)]) -> Vec<u8> {
 
 /// FASTA and FASTQ files of every shape, of a few bytes to a few chunks of the SIMD reader, plain,
 /// gzipped and in tar archives along with files of other kinds, read by both readers.
-/// `GGCAT_SIMD_SYNTHETIC_CASES` sets how many (100 by default).
+/// `GGCAT_TEST_SIMD_SYNTHETIC_CASES` sets how many (100 by default).
 #[test]
 fn simd_reader_matches_the_line_reader_on_synthetic_inputs() {
-    let cases: u64 = std::env::var("GGCAT_SIMD_SYNTHETIC_CASES").map_or(100, |cases| {
+    let cases: u64 = std::env::var("GGCAT_TEST_SIMD_SYNTHETIC_CASES").map_or(100, |cases| {
         cases
             .parse()
-            .expect("GGCAT_SIMD_SYNTHETIC_CASES is not a number")
+            .expect("GGCAT_TEST_SIMD_SYNTHETIC_CASES is not a number")
     });
     let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("simd-synthetic-{}", std::process::id()));

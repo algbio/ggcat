@@ -34,9 +34,9 @@ pub struct BypassPolicy {
 impl BypassPolicy {
     pub fn from_config() -> Self {
         Self {
-            min_collapse_percent: config::MINIMIZER_DEDUP_BYPASS_COLLAPSE_PERCENT,
-            min_records: config::MINIMIZER_DEDUP_BYPASS_MIN_RECORDS,
-            skip_factor: config::MINIMIZER_DEDUP_BYPASS_SKIP_FACTOR,
+            min_collapse_percent: *config::MINIMIZER_DEDUP_BYPASS_COLLAPSE_PERCENT,
+            min_records: *config::MINIMIZER_DEDUP_BYPASS_MIN_RECORDS,
+            skip_factor: *config::MINIMIZER_DEDUP_BYPASS_SKIP_FACTOR,
             start_bypassing: false,
         }
     }
