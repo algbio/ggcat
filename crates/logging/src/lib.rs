@@ -1,4 +1,5 @@
 #[cfg(feature = "detailed-stats")]
+#[path = "../../../dev/stats/mod.rs"]
 pub mod stats;
 
 #[cfg(not(feature = "detailed-stats"))]

@@ -10,13 +10,6 @@ macro_rules! stats {
             stats.assembler.$name = value;
         }
     };
-    (stats.assembler.$name:ident = $($items:tt)*) => {
-        {
-            use $crate::generate_stat_id;
-            let mut stats = $crate::stats::STATS.lock();
-            stats.assembler.$name = $($items)*;
-        }
-    };
     (stats.$name:ident = $($items:tt)*) => {
         {
             use $crate::generate_stat_id;
