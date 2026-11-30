@@ -9,7 +9,7 @@ config = { package = "ggcat_config", path = "../config" }
 utils = { package = "ggcat_utils", path = "../utils" }
 
 # Common libraries
-parallel-processor = "0.3.4"
+parallel-processor = "0.3.5"
 streaming-libdeflate-rs = "0.3.1"
 nightly-quirks = "0.1.5"
 

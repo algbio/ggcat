@@ -3,6 +3,9 @@ target
 .vscode
 working-dir/
 
-# Files for testingm
+# Files for testing
 *.fa
 *.log
+
+# Python bytecode of the test scripts
+__pycache__/

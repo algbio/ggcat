@@ -17,7 +17,7 @@ simd_accel = { package = "ggcat_simd_accel", path = "../simd-accel" }
 
 
 # Common libraries
-parallel-processor = "0.3.4"
+parallel-processor = "0.3.5"
 streaming-libdeflate-rs = "0.3.1"
 nightly-quirks = "0.1.5"
 
