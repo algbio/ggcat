@@ -36,6 +36,8 @@ anyhow = "1.0.104"
 [features]
 detailed-stats = ["ggcat-logging/detailed-stats"]
 tunables = ["config/tunables"]
+# The k-mer counters in the unitigs' headers (KC:i, km:f)
+kmer-counters = ["assembler/support_kmer_counters"]
 
 # Features used to filter ggcat capabilites
 default = ["full"]
