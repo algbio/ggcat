@@ -1,5 +1,4 @@
 use byteorder::ReadBytesExt;
-use colors::colors_manager::ColorsMergeManager;
 use colors::colors_manager::color_types::{PartialUnitigsColorStructure, TempUnitigColorStructure};
 use colors::colors_manager::{ColorsManager, color_types};
 use config::{
@@ -48,7 +47,7 @@ use parallel_processor::phase_times_monitor::PHASES_TIMES_MONITOR;
 use parallel_processor::utils::scoped_thread_local::ScopedThreadLocal;
 use parking_lot::Mutex;
 use rayon::{current_num_threads, prelude::*};
-use sequence_output::sequences_joiner::IndirectSequencesJoiner;
+use sequence_output::sequences_joiner::{IndirectSequencesJoiner, drop_closing_kmer};
 use sequence_output::structured_sequences::concurrent::DynSequenceWriter;
 use std::cmp::Reverse;
 use std::fs::File;
@@ -900,7 +899,9 @@ pub fn extend_unitigs<MH: HashFunctionFactory, CX: ColorsManager>(
                             if info.is_circular {
                                 // Write a circular unitig
 
-                                let trim_color = read.bases_count() > k;
+                                // The last k-mer repeats the first: it is dropped, base, colour and
+                                // count, unless the unitig is that k-mer alone.
+                                let drops_kmer = read.bases_count() > k;
                                 let bases_count = (read.bases_count() - 1).max(k);
 
                                 // Both the extremities are the same canonical kmer, but it is a real cycle only if
@@ -920,8 +921,8 @@ pub fn extend_unitigs<MH: HashFunctionFactory, CX: ColorsManager>(
                                     _ => &mut tmp_final_unitigs_buffer,
                                 };
 
-                                if trim_color {
-                                    CX::ColorsMergeManagerType::pop_base(&mut read_struct.extra.colors, &mut extra_buffer.0);
+                                if drops_kmer {
+                                    drop_closing_kmer::<CX>(&mut read_struct.extra, &mut extra_buffer.0);
                                 }
 
                                 circular_unitigs_buffer.add_read(
