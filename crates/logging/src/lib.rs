@@ -2,6 +2,11 @@
 #[path = "../../../dev/stats/mod.rs"]
 pub mod stats;
 
+/// Whether this build records stats: per-instance counters in hot code are written
+/// `if ggcat_logging::STATS { ... }`, type-checked in every build and removed by the compiler
+/// without the `detailed-stats` feature.
+pub const STATS: bool = cfg!(feature = "detailed-stats");
+
 #[cfg(not(feature = "detailed-stats"))]
 pub mod stats {
     use serde::{Deserialize, Serialize};

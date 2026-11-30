@@ -11,6 +11,9 @@ use std::{
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatId(u64);
@@ -228,8 +231,6 @@ impl AssemblerStats {
 
 #[derive(Serialize)]
 pub struct StatsManager {
-    #[serde(skip)]
-    pub start_time: Option<std::time::Instant>,
     pub input_counter: usize,
     pub assembler: AssemblerStats,
     pub transform: KmersTransformStats,
@@ -238,7 +239,6 @@ pub struct StatsManager {
 impl StatsManager {
     pub const fn empty() -> Self {
         Self {
-            start_time: None,
             input_counter: 0,
             assembler: AssemblerStats::empty(),
             transform: KmersTransformStats::empty(),
@@ -246,11 +246,80 @@ impl StatsManager {
     }
 }
 
+impl StatsManager {
+    /// Moves every record into `merged`, and the scalars that were set.
+    fn drain_into(&mut self, merged: &mut StatsManager) {
+        let (from, to) = (&mut self.assembler, &mut merged.assembler);
+        if from.preprocess_time.0 != Duration::ZERO {
+            to.preprocess_time = from.preprocess_time;
+        }
+        to.input_chunks.append(&mut from.input_chunks);
+        to.input_process_stats.append(&mut from.input_process_stats);
+        to.compact_reports.append(&mut from.compact_reports);
+        to.bucket_input_merge_stats
+            .append(&mut from.bucket_input_merge_stats);
+        to.kmers_merge_stats.append(&mut from.kmers_merge_stats);
+        let (from, to) = (&mut self.transform, &mut merged.transform);
+        to.buckets.append(&mut from.buckets);
+        to.resplits.append(&mut from.resplits);
+    }
+}
+
+/// Every thread's records, each thread writing only its own shard: no lock is shared between
+/// the threads that record. The registry keeps the shards alive past their threads, until
+/// [`write_stats`] moves their records out.
+static REGISTRY: Mutex<Vec<Arc<Mutex<StatsManager>>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static SHARD: Arc<Mutex<StatsManager>> = {
+        let shard = Arc::new(Mutex::new(StatsManager::empty()));
+        REGISTRY.lock().push(shard.clone());
+        shard
+    };
+}
+
+/// Runs `f` on the calling thread's records.
+pub fn with_shard<R>(f: impl FnOnce(&mut StatsManager) -> R) -> R {
+    SHARD.with(|shard| f(&mut shard.lock()))
+}
+
+/// The records of every shard written so far, which each [`write_stats`] adds to.
 pub static STATS: Mutex<StatsManager> = Mutex::new(StatsManager::empty());
+static MERGED: Mutex<StatsManager> = Mutex::new(StatsManager::empty());
+
+/// The first start time set: the run's start is kept as an offset from it, which a new run in
+/// the same process can overwrite with no lock.
+static ANCHOR: OnceLock<Instant> = OnceLock::new();
+static START_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the run's start time, read by [`start_time`].
+pub fn set_start_time(time: Instant) {
+    let anchor = *ANCHOR.get_or_init(|| time);
+    let nanos = time.saturating_duration_since(anchor).as_nanos() as u64;
+    START_NANOS.store(nanos, Ordering::Relaxed);
+}
+
+/// The run's start time, as [`set_start_time`] set it last.
+pub fn start_time() -> Instant {
+    let anchor = *ANCHOR.get().expect("no start time set");
+    anchor + Duration::from_nanos(START_NANOS.load(Ordering::Relaxed))
+}
+
+/// The input chunks numbered so far.
+static INPUT_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// The number of the next input chunk, from 1.
+pub fn next_input_chunk_id() -> usize {
+    INPUT_COUNTER.fetch_add(1, Ordering::Relaxed) + 1
+}
 
 pub fn write_stats(output_file: &Path) {
     let output_file = output_file.with_extension("json");
     let file = BufWriter::new(std::fs::File::create(output_file).unwrap());
-    let stats = STATS.lock();
-    serde_json::to_writer(file, &*stats).unwrap();
+    let mut merged = MERGED.lock();
+    for shard in REGISTRY.lock().iter() {
+        shard.lock().drain_into(&mut merged);
+    }
+    merged.input_counter = INPUT_COUNTER.load(Ordering::Relaxed);
+    serde_json::to_writer(file, &*merged).unwrap();
 }

@@ -65,7 +65,7 @@ impl<Factory: MinimizerBucketingExecutorFactory, SequencesStream: GenericSequenc
 
                     stats!(
                         let stat_end_time = ggcat_logging::get_stat_opt!(stats.start_time).elapsed();
-                        let chunk_index = { let counter = &mut ggcat_logging::get_stat!(stats.input_counter); *counter += 1; *counter };
+                        let chunk_index = ggcat_logging::stats::next_input_chunk_id();
                         let stat_seq_count = data.buffer.len();
                         let stat_seq_size = data.get_total_size();
                         let stats_id = ggcat_logging::generate_stat_id!();
@@ -101,16 +101,17 @@ impl<Factory: MinimizerBucketingExecutorFactory, SequencesStream: GenericSequenc
 
             // Which packet was the input's last is only known once it is read.
             stats!(if let Some(id) = last_stats_id {
-                let mut stats = ggcat_logging::stats::STATS.lock();
-                if let Some(chunk) = stats
-                    .assembler
-                    .input_chunks
-                    .iter_mut()
-                    .rev()
-                    .find(|chunk| chunk.id == id)
-                {
-                    chunk.is_last = true;
-                }
+                ggcat_logging::stats::with_shard(|stats| {
+                    if let Some(chunk) = stats
+                        .assembler
+                        .input_chunks
+                        .iter_mut()
+                        .rev()
+                        .find(|chunk| chunk.id == id)
+                    {
+                        chunk.is_last = true;
+                    }
+                });
             });
 
             Factory::input_records(&context.common.global_data, &stream_info, records);

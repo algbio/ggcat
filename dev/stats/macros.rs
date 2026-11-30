@@ -6,32 +6,24 @@ macro_rules! stats {
         {
             use $crate::generate_stat_id;
             let value = $($items)*;
-            let mut stats = $crate::stats::STATS.lock();
-            stats.assembler.$name = value;
+            $crate::stats::with_shard(|stats| stats.assembler.$name = value);
         }
     };
     (stats.$name:ident = $($items:tt)*) => {
         {
             use $crate::generate_stat_id;
             let value = ($($items)*);
-            let mut stats = $crate::stats::STATS.lock();
-            stats.$name = value;
+            $crate::stats::with_shard(|stats| stats.$name = value);
         }
     };
     (stats.$name:ident.$($items:tt)*) => {
         {
             use $crate::generate_stat_id;
-            let mut stats = $crate::stats::STATS.lock();
-            stats.$name.$($items)*;
+            $crate::stats::with_shard(|stats| { stats.$name.$($items)*; });
         }
     };
-    (let stats.$name:ident = $($items:tt)*) => {
-        {
-            use $crate::generate_stat_id;
-            let value = Some($($items)*);
-            let mut stats = $crate::stats::STATS.lock();
-            stats.$name = value;
-        }
+    (let stats.start_time = $($items:tt)*) => {
+        $crate::stats::set_start_time($($items)*)
     };
     ($($items:tt)*) => {
         $($items)*
@@ -53,14 +45,7 @@ macro_rules! generate_stat_id {
 
 #[macro_export]
 macro_rules! get_stat_opt {
-    (stats.$name:ident) => {
-        $crate::stats::STATS.lock().$name.unwrap()
-    };
-}
-
-#[macro_export]
-macro_rules! get_stat {
-    (stats.$name:ident) => {
-        $crate::stats::STATS.lock().$name
+    (stats.start_time) => {
+        $crate::stats::start_time()
     };
 }
