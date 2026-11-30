@@ -1928,20 +1928,45 @@ fn parsing_matches_a_parse_a_line_at_a_time() {
     }
 }
 
-/// Only an uncoloured run without k-mer counters, with a cutoff of 1, uses the LZ copies.
+/// An uncoloured run without k-mer counters and with a cutoff of 1 only skips the LZ copies;
+/// one with counters or a higher cutoff skips and counts them, if `k - m >= 2`; a coloured run
+/// never uses them.
 #[test]
-fn only_uncoloured_runs_without_counters_and_with_cutoff_1_skip_copies() {
-    assert_eq!(LzMode::for_assembler(false, false, 1), LzMode::SkipOnly);
-    for (colored, counters, cutoff) in [
-        (true, false, 1),
-        (false, true, 1),
-        (false, false, 2),
-        (true, true, 3),
-    ] {
+fn lz_mode_follows_colours_counters_cutoff_and_minimizer_length() {
+    assert_eq!(
+        LzMode::for_assembler(false, false, 1, 31, 15),
+        LzMode::SkipOnly
+    );
+    assert_eq!(
+        LzMode::for_assembler(false, false, 1, 16, 15),
+        LzMode::SkipOnly
+    );
+    for (counters, cutoff) in [(true, 1), (false, 2), (true, 3), (false, 3)] {
+        for (k, m) in [(31, 15), (32, 15), (17, 15)] {
+            assert_eq!(
+                LzMode::for_assembler(false, counters, cutoff, k, m),
+                LzMode::SkipAndCount,
+                "counters {counters}, cutoff {cutoff}, k {k}, m {m}"
+            );
+        }
+        for (k, m) in [(16, 15), (15, 15)] {
+            assert_eq!(
+                LzMode::for_assembler(false, counters, cutoff, k, m),
+                LzMode::Off,
+                "counters {counters}, cutoff {cutoff}, k {k}, m {m}"
+            );
+        }
+    }
+    for (counters, cutoff) in [(false, 1), (true, 1), (false, 2), (true, 3)] {
         assert_eq!(
-            LzMode::for_assembler(colored, counters, cutoff),
+            LzMode::for_assembler(true, counters, cutoff, 31, 15),
             LzMode::Off,
-            "coloured {colored}, counters {counters}, cutoff {cutoff}"
+            "coloured, counters {counters}, cutoff {cutoff}"
         );
     }
+    // Counting reparses `2k - m` bases at each edge; skipping alone, `k - 1`.
+    assert_eq!(LzMode::SkipAndCount.copy_margin(31, 15), 47);
+    assert_eq!(LzMode::SkipAndCount.copy_margin(31, 12), 50);
+    assert_eq!(LzMode::SkipOnly.copy_margin(31, 15), 30);
+    assert_eq!(LzMode::Off.copy_margin(31, 15), 0);
 }

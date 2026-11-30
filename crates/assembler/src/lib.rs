@@ -175,12 +175,19 @@ pub fn run_assembler<MergingHash: HashFunctionFactory, AssemblerColorsManager: C
 
     let second_buckets_count = BucketsCount::new(second_buckets_count_log, ExtraBuckets::None);
 
-    // The LZ copies of the inputs are used only in the configurations that support them.
-    let lz_mode = LzMode::for_assembler(
-        AssemblerColorsManager::COLORS_ENABLED,
-        cfg!(feature = "support_kmer_counters"),
-        min_multiplicity,
-    );
+    // The LZ copies of the inputs are used only in the configurations that support them, and
+    // not at all with `LZ_OFF`.
+    let lz_mode = if config::LZ_OFF.load(Ordering::Relaxed) {
+        LzMode::Off
+    } else {
+        LzMode::for_assembler(
+            AssemblerColorsManager::COLORS_ENABLED,
+            cfg!(feature = "support_kmer_counters"),
+            min_multiplicity,
+            k,
+            m,
+        )
+    };
     ggcat_logging::info!("LZ mode: {lz_mode:?}");
 
     let buckets = if step <= AssemblerPhase::MinimizerBucketing {

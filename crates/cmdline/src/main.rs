@@ -95,6 +95,10 @@ struct CommonArgs {
     #[arg(long = "keep-temp-files", help_heading = "Advanced Options")]
     pub keep_temp_files: bool,
 
+    /// Read the inputs whole, ignoring the copies their LZ compression records
+    #[arg(long = "lz-off", help_heading = "Advanced Options")]
+    pub lz_off: bool,
+
     #[arg(short = 'j', long, default_value = "16")]
     pub threads_count: usize,
 
@@ -321,6 +325,7 @@ fn initialize(args: &CommonArgs, out_file: &PathBuf) -> &'static GGCATInstance {
     });
 
     ggcat_api::debug::DEBUG_KEEP_FILES.store(args.keep_temp_files, Ordering::Relaxed);
+    ggcat_api::debug::DEBUG_LZ_OFF.store(args.lz_off, Ordering::Relaxed);
     *ggcat_api::debug::BUCKETS_COUNT_LOG_FORCE.lock() = args.buckets_count_log;
     ggcat_api::debug::DEBUG_ONLY_BSTATS.store(args.only_bstats, Ordering::Relaxed);
     OUTPUT_COMPRESSION_LEVEL.store(args.output_compression_level, Ordering::Relaxed);

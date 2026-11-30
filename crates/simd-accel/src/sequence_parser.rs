@@ -249,27 +249,44 @@ pub enum LzMode {
     /// k-mers: only for an uncoloured graph, without k-mer counters, and with a cutoff (the
     /// minimum multiplicity) of 1.
     SkipOnly,
-    /// The copies are followed with the multiplicities of their k-mers. Not implemented yet: it
-    /// is meant for every uncoloured configuration, then the coloured ones.
+    /// The copies are followed so that they can be skipped with the multiplicities of their
+    /// k-mers kept: each skipped copy counts once more the superkmers its source holds whole,
+    /// and the parts of those crossing its ends. For an uncoloured graph, with k-mer counters
+    /// or a cutoff above 1, and minimizers of at most `k - 2` bases.
     SkipAndCount,
 }
 
 impl LzMode {
-    /// The mode of an assembler run: coloured or not, with k-mer counters or not, and with
-    /// cutoff `min_multiplicity`.
-    pub fn for_assembler(colored: bool, kmer_counters: bool, min_multiplicity: usize) -> Self {
-        if !colored && !kmer_counters && min_multiplicity == 1 {
+    /// The mode of an assembler run: coloured or not, with k-mer counters or not, with cutoff
+    /// `min_multiplicity`, k-mers of `k` bases and minimizers of `m`. Counting needs the
+    /// superkmers' stream positions, which only the SIMD finder gives, for `k - m >= 2`.
+    pub fn for_assembler(
+        colored: bool,
+        kmer_counters: bool,
+        min_multiplicity: usize,
+        k: usize,
+        m: usize,
+    ) -> Self {
+        if colored {
+            Self::Off
+        } else if !kmer_counters && min_multiplicity == 1 {
             Self::SkipOnly
+        } else if k >= m + 2 {
+            Self::SkipAndCount
         } else {
             Self::Off
         }
     }
 
     /// How many bases a copy loses at each end, with k-mers of `k` bases and minimizers of `m`:
-    /// the bases its destination still reads. With [`Self::SkipOnly`], `k − 1`: a k-mer read
-    /// twice changes nothing with a cutoff of 1, so the destination only has to read again the
-    /// k-mers that straddle the copy's edges, which lie within `k − 1` bases of an edge. With
-    /// [`Self::SkipAndCount`], `2k − m`, which keeps whole superkmers at the edges. None
+    /// the bases its destination still reads. With [`Self::SkipOnly`], `k - 1`: the destination
+    /// reads again exactly the k-mers that straddle the copy's edges, which lie within `k - 1`
+    /// bases of an edge, and a k-mer read twice changes nothing with a cutoff of 1. With
+    /// [`Self::SkipAndCount`], `2k - m`: the k-mers of the superkmers lying wholly inside the
+    /// copy's source are counted from there, and the destination reparses the rest, its own
+    /// superkmers cut where the first and last whole source superkmer begin and end. A superkmer
+    /// holds at most `k - m + 1` k-mers, so the first whole one starts at most `k - m` bases into
+    /// the copy, and the destination must read through its first k-mer: `2k - m` bases. None
     /// otherwise.
     pub fn copy_margin(self, k: usize, m: usize) -> u32 {
         match self {
@@ -1371,4 +1388,5 @@ impl SequenceParser {
 }
 
 #[cfg(test)]
+#[path = "../../../dev/simd-accel/sequence_parser/tests.rs"]
 mod tests;
