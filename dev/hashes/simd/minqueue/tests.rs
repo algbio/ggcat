@@ -1,5 +1,6 @@
 use super::*;
 use crate::rolling::batch_minqueue::BatchMinQueue;
+use crate::rolling::splits_reference::minimizer_splits;
 use crate::simd::PackedLanes;
 
 /// `count` base codes, from `seed`: random stretches and periodic ones, of periods 1 to 4,
@@ -140,35 +141,45 @@ fn splits_match<const DUP: bool>(
     size: usize,
     case: &str,
 ) {
+    splits_match_with::<DUP, false>(lanes, m, size, case);
+}
+
+/// Each lane's splits against the brute-force ones of its m-mers: with `POSITIONS`, as
+/// `get_minimizer_splits_with` makes them, with the rightmost copies.
+fn splits_match_with<const DUP: bool, const POSITIONS: bool>(
+    lanes: PackedLanes<SIMD_LANES>,
+    m: usize,
+    size: usize,
+    case: &str,
+) {
     let items = lane_items(lanes, m);
     for (skip_begin, skip_end) in [(0, 0), (1, 0), (0, 1), (1, 1), (3, 2)] {
-        let mut expected = vec![Vec::new(); SIMD_LANES];
-        // The scalar queue's end of the last part needs a window of m-mers, at least.
-        if items[0].len() >= size.max(skip_begin + skip_end) {
-            for lane in 0..SIMD_LANES {
-                BatchMinQueue::<u32>::new(size).get_minimizer_splits::<_, DUP>(
-                    items[lane].iter().copied(),
-                    skip_begin,
-                    skip_end,
-                    |index, (value, extra), is_last| {
-                        expected[lane].push((index, (value as u32, extra), is_last))
-                    },
-                );
-            }
-        }
+        let expected: Vec<Vec<_>> = items
+            .iter()
+            .map(|lane| {
+                minimizer_splits::<_, DUP, POSITIONS>(lane, size, skip_begin, skip_end)
+                    .into_iter()
+                    .map(|(index, (value, extra), is_last, continues)| {
+                        (index, (value as u32, extra), is_last, continues)
+                    })
+                    .collect()
+            })
+            .collect();
         for kernel in HashKernel::supported() {
             let mut found = vec![Vec::new(); SIMD_LANES];
-            BatchMinQueueLanes::new(size).get_minimizer_splits::<_, DUP>(
+            BatchMinQueueLanes::new(size).get_minimizer_splits_with::<_, DUP, POSITIONS>(
                 CanonicalNtHashLanes::new(lanes, m).unwrap(),
                 kernel,
                 skip_begin,
                 skip_end,
-                |lane, index, minimizer, is_last| found[lane].push((index, minimizer, is_last)),
+                |lane, index, minimizer, is_last, continues| {
+                    found[lane].push((index, minimizer, is_last, continues))
+                },
             );
             for lane in 0..SIMD_LANES {
                 assert_eq!(
                     found[lane], expected[lane],
-                    "{kernel:?}, dup {DUP}, {case}, skips {skip_begin} {skip_end}, lane {lane}"
+                    "{kernel:?}, dup {DUP}, positions {POSITIONS}, {case}, skips {skip_begin} {skip_end}, lane {lane}"
                 );
             }
         }
@@ -176,10 +187,17 @@ fn splits_match<const DUP: bool>(
 }
 
 #[test]
-fn every_lane_is_split_as_the_scalar_queue_splits_it() {
+fn every_lane_is_split_where_its_windows_minimizer_changes() {
     for_every_case(|lanes, m, size, case| {
         splits_match::<false>(lanes, m, size, &case);
         splits_match::<true>(lanes, m, size, &case);
+    });
+}
+
+#[test]
+fn every_lane_is_split_where_its_rightmost_copies_change_with_duplicate_positions() {
+    for_every_case(|lanes, m, size, case| {
+        splits_match_with::<true, true>(lanes, m, size, &case);
     });
 }
 

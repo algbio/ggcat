@@ -32,8 +32,59 @@ fn setting(name: &str, default: usize) -> usize {
     std::env::var(name).map_or(default, |value| value.parse().expect(name))
 }
 
-/// `count` random bases, packed.
+/// `count` bases, packed: random, or with `MINQUEUE_BENCH_INPUT=lowent` stretches of short
+/// periods (1 to 4) between random ones, or the first ACGT bases of the FASTA file it names,
+/// repeated if too short.
 fn packed_bases(count: usize) -> Vec<u8> {
+    let input = std::env::var("MINQUEUE_BENCH_INPUT").unwrap_or_default();
+    if input.is_empty() || input == "random" {
+        return random_packed_bases(count);
+    }
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let codes: Vec<u8> = if input == "lowent" {
+        let mut codes = Vec::with_capacity(count);
+        while codes.len() < count {
+            let stretch = (next() % 60 + 1) as usize;
+            let period = if next() % 2 == 0 { (next() % 4 + 1) as usize } else { stretch };
+            let motif: Vec<u8> = (0..period).map(|_| (next() % 4) as u8).collect();
+            codes.extend((0..stretch).map(|index| motif[index % period]));
+        }
+        codes
+    } else {
+        let text = std::fs::read(&input).expect("MINQUEUE_BENCH_INPUT file");
+        let mut codes = Vec::with_capacity(count);
+        for line in text.split(|&byte| byte == b'\n') {
+            if line.first() == Some(&b'>') {
+                continue;
+            }
+            codes.extend(line.iter().filter_map(|&byte| match byte {
+                b'A' | b'a' => Some(0u8),
+                b'C' | b'c' => Some(1),
+                b'T' | b't' => Some(2),
+                b'G' | b'g' => Some(3),
+                _ => None,
+            }));
+        }
+        assert!(!codes.is_empty());
+        codes
+    };
+    (0..count / 4)
+        .map(|byte| {
+            (0..4).fold(0u8, |packed, base| {
+                packed | codes[(4 * byte + base) % codes.len()] << (2 * base)
+            })
+        })
+        .collect()
+}
+
+/// `count` random bases, packed.
+fn random_packed_bases(count: usize) -> Vec<u8> {
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     (0..count / 4)
         .map(|_| {
@@ -86,14 +137,25 @@ fn splits_simd(
     kernel: HashKernel,
     queue: &mut BatchMinQueueLanes,
 ) -> u64 {
+    splits_simd_with::<false>(bases, lane_bases, m, kernel, queue)
+}
+
+/// [`splits_simd`], with `DUPLICATE_POSITIONS` as `get_minimizer_splits_with`.
+fn splits_simd_with<const DUPLICATE_POSITIONS: bool>(
+    bases: &[u8],
+    lane_bases: usize,
+    m: usize,
+    kernel: HashKernel,
+    queue: &mut BatchMinQueueLanes,
+) -> u64 {
     let lanes = PackedLanes::<SIMD_LANES>::new(bases, 0, lane_bases * SIMD_LANES, 0);
     let mut checksum = 0;
-    queue.get_minimizer_splits::<_, true>(
+    queue.get_minimizer_splits_with::<_, true, DUPLICATE_POSITIONS>(
         CanonicalNtHashLanes::new(lanes, m).unwrap(),
         kernel,
         0,
         0,
-        |lane, index, (value, extra), last| {
+        |lane, index, (value, extra), last, _| {
             checksum ^= fold_split(lane, index, (value as u64, extra), last)
         },
     );
@@ -141,6 +203,13 @@ fn bench(c: &mut Criterion) {
         }),
     )];
     for kernel in HashKernel::supported() {
+        versions.push((
+            format!("32-bit-{kernel:?}-splits-duppos"),
+            Box::new(move || {
+                let mut queue = BatchMinQueueLanes::new(window);
+                Box::new(move || splits_simd_with::<true>(bases, lane_bases, m, kernel, &mut queue))
+            }),
+        ));
         versions.push((
             format!("32-bit-{kernel:?}-splits"),
             Box::new(move || {

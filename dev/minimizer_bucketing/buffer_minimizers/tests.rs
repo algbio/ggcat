@@ -1,8 +1,11 @@
 use super::*;
-use hashes::rolling::batch_minqueue::BatchMinQueue;
 use io::simd::SequenceParser;
+use splits_reference::minimizer_splits;
 use std::collections::BTreeMap;
 use utils::dna_sequence::DnaSequencesFileType;
+
+#[path = "../../hashes/rolling/splits_reference.rs"]
+mod splits_reference;
 
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
@@ -57,10 +60,10 @@ fn buffers(
 /// A run, without the lane that found it or its part.
 type Run = (usize, usize, u32, usize, bool);
 
-/// `run` with the position and strand of a duplicated minimizer left out: its run does not
-/// follow them.
-fn comparable<const DUP: bool>(run: Run) -> Run {
-    if DUP && run.2 & 1 == 0 {
+/// `run` with the position and strand of a duplicated minimizer left out if `dup` (without
+/// duplicate positions its run does not follow them).
+fn comparable_if(dup: bool, run: Run) -> Run {
+    if dup && run.2 & 1 == 0 {
         (run.0, run.1, run.2, 0, false)
     } else {
         run
@@ -106,9 +109,20 @@ fn items(buffer: &SequenceBuffer, first: usize, bases: usize, m: usize) -> Vec<(
     items
 }
 
-/// The runs a scalar queue finds in each part of the sequences of `buffer` alone, with the
-/// one-lane hash and each m-mer's index and strand as its `X`.
-fn scalar_runs<const DUP: bool>(
+/// The runs of each part of the sequences of `buffer` alone, from the brute-force splits of
+/// its m-mers, with the one-lane hash and each m-mer's index and strand as their `X`.
+fn reference_runs<const DUP: bool>(
+    buffer: &SequenceBuffer,
+    k: usize,
+    m: usize,
+    window: usize,
+) -> BTreeMap<(usize, usize), Vec<Run>> {
+    reference_runs_with::<DUP, false>(buffer, k, m, window)
+}
+
+/// [`reference_runs`], with `POSITIONS` as `get_minimizer_splits_with`: duplicated minimizers'
+/// runs keep their position and strand, as they follow them.
+fn reference_runs_with<const DUP: bool, const POSITIONS: bool>(
     buffer: &SequenceBuffer,
     k: usize,
     m: usize,
@@ -124,23 +138,20 @@ fn scalar_runs<const DUP: bool>(
             m,
         );
         let (mut start, mut found) = (0, Vec::new());
-        BatchMinQueue::<u32>::new(window).get_minimizer_splits::<_, DUP>(
-            items.into_iter(),
-            0,
-            0,
-            |end, (value, extra), is_last| {
-                let end = end + is_last as usize;
-                let run = (
-                    start,
-                    end,
-                    value as u32,
-                    (extra >> 1) as usize,
-                    extra & 1 == 1,
-                );
-                found.push(comparable::<DUP>(run));
-                start = end;
-            },
-        );
+        for (end, (value, extra), is_last, _) in
+            minimizer_splits::<_, DUP, POSITIONS>(&items, window, 0, 0)
+        {
+            let end = end + is_last as usize;
+            let run = (
+                start,
+                end,
+                value as u32,
+                (extra >> 1) as usize,
+                extra & 1 == 1,
+            );
+            found.push(comparable_if(DUP && !POSITIONS, run));
+            start = end;
+        }
         runs.insert((sequence, offset), found);
     }
     runs
@@ -155,9 +166,20 @@ fn buffer_runs<const DUP: bool>(
     window: usize,
     kernel: HashKernel,
 ) -> BTreeMap<(usize, usize), Vec<Run>> {
+    buffer_runs_with::<DUP, false>(buffer, k, m, window, kernel)
+}
+
+/// [`buffer_runs`], from `runs_with`, as [`reference_runs_with`].
+fn buffer_runs_with<const DUP: bool, const POSITIONS: bool>(
+    buffer: &SequenceBuffer,
+    k: usize,
+    m: usize,
+    window: usize,
+    kernel: HashKernel,
+) -> BTreeMap<(usize, usize), Vec<Run>> {
     let parts = parts(buffer, k);
     let mut runs: BTreeMap<_, Vec<Run>> = BTreeMap::new();
-    BufferMinimizers::new(k, m, window, kernel).runs::<DUP>(buffer, |run| {
+    BufferMinimizers::new(k, m, window, kernel).runs_with::<DUP, POSITIONS>(buffer, |run| {
         assert!(run.start < run.end && run.end <= run.windows, "{run:?}");
         assert_eq!(
             parts.get(&(run.sequence, run.offset)),
@@ -167,7 +189,7 @@ fn buffer_runs<const DUP: bool>(
         assert_eq!(run.windows, run.bases + 2 - window - m, "{run:?}");
         let part = runs.entry((run.sequence, run.offset)).or_default();
         let found = (run.start, run.end, run.value, run.position, run.is_forward);
-        part.push(comparable::<DUP>(found));
+        part.push(comparable_if(DUP && !POSITIONS, found));
     });
     runs
 }
@@ -183,7 +205,7 @@ fn each_part_has_the_runs_of_a_queue_on_it_alone() {
     for (seed, records, longest) in [(1, 1, 30_000), (2, 60, 3000), (3, 400, 300), (4, 2000, 40)] {
         for (k, m, window) in SHAPES {
             for buffer in buffers(seed, records, longest, false, k) {
-                let expected = scalar_runs::<true>(&buffer, k, m, window);
+                let expected = reference_runs::<true>(&buffer, k, m, window);
                 for kernel in HashKernel::supported() {
                     assert_eq!(
                         buffer_runs::<true>(&buffer, k, m, window, kernel),
@@ -191,7 +213,7 @@ fn each_part_has_the_runs_of_a_queue_on_it_alone() {
                         "{kernel:?}, seed {seed}, k {k}, m {m}, window {window}"
                     );
                 }
-                let expected = scalar_runs::<false>(&buffer, k, m, window);
+                let expected = reference_runs::<false>(&buffer, k, m, window);
                 let found = buffer_runs::<false>(&buffer, k, m, window, HashKernel::detect());
                 assert_eq!(found, expected, "no duplicates, seed {seed}, k {k}, m {m}");
             }
@@ -266,6 +288,98 @@ fn every_kmer_is_in_one_part_and_every_window_in_one_run_with_its_minimum() {
                             "{kernel:?}, k {k}, part {index} {offset}"
                         );
                     }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn duplicate_position_runs_follow_their_rightmost_copy_in_every_window() {
+    for (seed, records, longest) in [(7, 60, 3000), (8, 1000, 80)] {
+        for (k, m, window) in [(7, 3, 4), (25, 7, 18), (31, 12, 19), (31, 15, 16)] {
+            for buffer in buffers(seed, records, longest, true, k) {
+                let expected = reference_runs_with::<true, true>(&buffer, k, m, window);
+                let descriptions = buffer.descriptions();
+                for kernel in HashKernel::supported() {
+                    let runs = buffer_runs_with::<true, true>(&buffer, k, m, window, kernel);
+                    assert_eq!(runs, expected, "{kernel:?}, seed {seed}, k {k}, m {m}");
+                    for (&(index, offset), part_runs) in &runs {
+                        let first = descriptions[index].bases_start + offset;
+                        let bases = buffer_part_bases(&buffer, k, index, offset);
+                        let keys: Vec<u32> = items(&buffer, first, bases, m)
+                            .iter()
+                            .map(|&(value, _)| value as u32 & !1)
+                            .collect();
+                        for &(start, end, value, position, _) in part_runs {
+                            // At most a window of m-mers' windows, each holding the run's copy
+                            // as its rightmost copy of the minimum.
+                            assert!(end - start <= window, "{kernel:?}, k {k}: {start}..{end}");
+                            for first in start..end {
+                                let window_keys = &keys[first..first + window];
+                                let minimum = *window_keys.iter().min().unwrap();
+                                assert_eq!(value & !1, minimum);
+                                let rightmost = (first..first + window)
+                                    .rev()
+                                    .find(|&i| keys[i] == minimum)
+                                    .unwrap();
+                                assert_eq!(position, rightmost, "{kernel:?}, k {k}, window {first}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The bases of the part of sequence `index` at `offset`.
+fn buffer_part_bases(buffer: &SequenceBuffer, k: usize, index: usize, offset: usize) -> usize {
+    parts(buffer, k)[&(index, offset)]
+}
+
+#[test]
+fn duplicate_position_runs_are_cut_where_the_same_duplicated_minimizer_goes_on() {
+    for (seed, records, longest) in [(9, 60, 3000), (10, 1000, 80)] {
+        for (k, m, window) in [(7, 3, 4), (25, 7, 18), (31, 12, 19)] {
+            for buffer in buffers(seed, records, longest, true, k) {
+                let descriptions = buffer.descriptions();
+                // Each part's cuts from the brute-force splits of it alone: after a run whose next has
+                // the same duplicated value, and before that next.
+                let mut expected: BTreeMap<(usize, usize), Vec<(usize, bool, bool)>> =
+                    BTreeMap::new();
+                for (&(sequence, offset), &bases) in &parts(&buffer, k) {
+                    let items = items(&buffer, descriptions[sequence].bases_start + offset, bases, m);
+                    let (mut start, mut before, mut cuts) = (0, false, Vec::new());
+                    for (end, _, is_last, continues) in
+                        minimizer_splits::<_, true, true>(&items, window, 0, 0)
+                    {
+                        cuts.push((start, before, continues));
+                        assert!(!(is_last && continues));
+                        (start, before) = (end, continues);
+                    }
+                    expected.insert((sequence, offset), cuts);
+                }
+                for kernel in HashKernel::supported() {
+                    let mut found: BTreeMap<_, Vec<_>> = BTreeMap::new();
+                    BufferMinimizers::new(k, m, window, kernel).runs_with::<true, true>(
+                        &buffer,
+                        |run| {
+                            if run.cut_before || run.cut_after {
+                                // Only between runs of one duplicated value.
+                                assert_eq!(run.value & 1, 0, "{run:?}");
+                            }
+                            found
+                                .entry((run.sequence, run.offset))
+                                .or_default()
+                                .push((run.start, run.cut_before, run.cut_after));
+                        },
+                    );
+                    assert_eq!(found, expected, "{kernel:?}, seed {seed}, k {k}, m {m}");
+                    // Without positions, no cut.
+                    BufferMinimizers::new(k, m, window, kernel).runs::<true>(&buffer, |run| {
+                        assert!(!run.cut_before && !run.cut_after, "{run:?}");
+                    });
                 }
             }
         }
