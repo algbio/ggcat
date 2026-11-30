@@ -43,6 +43,9 @@ pub struct BatchMinQueueLanes {
 /// `u64`; and the minimum of the window before, value and extra, those parts' minimizer.
 struct SplitsBuffers {
     changed: Vec<u8>,
+    /// With duplicate positions, the lanes of `changed` whose next part has the same
+    /// duplicated minimizer, laid out as `changed`.
+    continued: Vec<u8>,
     values: Batches,
     extras: Batches,
 }
@@ -67,6 +70,7 @@ impl BatchMinQueueLanes {
             extras: [batch(), batch()],
             splits: SplitsBuffers {
                 changed: vec![0; size.next_multiple_of(8)],
+                continued: vec![0; size.next_multiple_of(8)],
                 values: batch(),
                 extras: batch(),
             },
@@ -101,7 +105,7 @@ impl BatchMinQueueLanes {
             callback: minimizers_callback,
             flush: minimizers_flush,
         };
-        let task = Queue::<_, ENABLE_DUPLICATE_CHECKING>::new(
+        let task = Queue::<_, ENABLE_DUPLICATE_CHECKING, false>::new(
             (*size, values, extras),
             hashes.len(),
             0,
@@ -129,13 +133,47 @@ impl BatchMinQueueLanes {
         skip_ending_count: usize,
         splits_callback: impl FnMut(usize, usize, (u32, u32), bool),
     ) {
+        let mut splits_callback = splits_callback;
+        self.get_minimizer_splits_with::<_, ENABLE_DUPLICATE_CHECKING, false>(
+            hashes,
+            kernel,
+            skip_beginning_count,
+            skip_ending_count,
+            #[inline(always)]
+            |lane, index, minimizer, is_last, _| splits_callback(lane, index, minimizer, is_last),
+        );
+    }
+
+    /// [`Self::get_minimizer_splits`], but with `DUPLICATE_POSITIONS` a window's minimum is the
+    /// rightmost copy of its smallest value, and a duplicated minimizer splits where that copy
+    /// changes too: where a new copy enters a window (where the rightmost leaves, the value
+    /// changes). Every window of a part then holds its minimizer item, as for a unique
+    /// minimizer, so a part spans at most `size` windows. The split rule is not the same on the
+    /// two strands, which the k-mers merge's halving at split points needs: only for the LZ
+    /// copies' superkmers, which need parts as short. The scalar queue has no such mode.
+    ///
+    /// `splits_callback` also gets whether the next part of the lane has the same duplicated
+    /// minimizer, the part ending where its rightmost copy changes (always false without
+    /// `DUPLICATE_POSITIONS`): a split its caller cuts so that no k-mer is in both parts.
+    pub fn get_minimizer_splits_with<
+        S: BaseLanes<SIMD_LANES> + Copy,
+        const ENABLE_DUPLICATE_CHECKING: bool,
+        const DUPLICATE_POSITIONS: bool,
+    >(
+        &mut self,
+        hashes: CanonicalNtHashLanes<S, SIMD_LANES>,
+        kernel: HashKernel,
+        skip_beginning_count: usize,
+        skip_ending_count: usize,
+        splits_callback: impl FnMut(usize, usize, (u32, u32), bool, bool),
+    ) {
         let Self {
             size,
             values,
             extras,
             splits,
         } = self;
-        let mut output = Splits::<_, ENABLE_DUPLICATE_CHECKING> {
+        let mut output = Splits::<_, ENABLE_DUPLICATE_CHECKING, DUPLICATE_POSITIONS> {
             callback: splits_callback,
             skip_beginning_count,
             // As the scalar queue's: a lane's m-mers, the skipped ones too, less a window.
@@ -145,7 +183,7 @@ impl BatchMinQueueLanes {
             first: 0,
             kept: 0,
         };
-        let task = Queue::<_, ENABLE_DUPLICATE_CHECKING>::new(
+        let task = Queue::<_, ENABLE_DUPLICATE_CHECKING, DUPLICATE_POSITIONS>::new(
             (*size, values, extras),
             hashes.len(),
             skip_beginning_count,
@@ -211,7 +249,7 @@ impl<F: FnMut(usize, &MinimizerLanes), G: FnMut(bool)> WindowsOutput for Minimiz
 /// The parts of each lane, a part ending where its windows' minimum changes: what
 /// `get_minimizer_splits` hands out. Each window's changed lanes, and the minimum of the window
 /// before, are kept as the windows come; the parts are handed out after each batch.
-struct Splits<'a, F, const DUPLICATES: bool> {
+struct Splits<'a, F, const DUPLICATES: bool, const POSITIONS: bool> {
     callback: F,
     skip_beginning_count: usize,
     /// Where the last part of a lane ends.
@@ -225,8 +263,11 @@ struct Splits<'a, F, const DUPLICATES: bool> {
     kept: usize,
 }
 
-impl<F: FnMut(usize, usize, (u32, u32), bool), const DUPLICATES: bool> WindowsOutput
-    for Splits<'_, F, DUPLICATES>
+impl<
+    F: FnMut(usize, usize, (u32, u32), bool, bool),
+    const DUPLICATES: bool,
+    const POSITIONS: bool,
+> WindowsOutput for Splits<'_, F, DUPLICATES, POSITIONS>
 {
     /// Keeps the lanes the window ends a part of, and the window before's minimum, with no
     /// branch: some lane's minimum changes at most windows, too irregularly for a branch on it
@@ -239,16 +280,24 @@ impl<F: FnMut(usize, usize, (u32, u32), bool), const DUPLICATES: bool> WindowsOu
         (value, extra): (V, V),
         (before_value, before_extra): (V, V),
     ) {
-        // As the scalar queue's splits: a duplicated minimizer only where its value changes.
-        let changed = unsafe {
+        // As the scalar queue's splits: a duplicated minimizer only where its value changes, or,
+        // here only, with `POSITIONS` where its (rightmost) copy changes too.
+        let (changed, continued) = unsafe {
             let same_value = V::mask_bits(value.equal(before_value));
             let same_extra = V::mask_bits(extra.equal(before_extra));
-            let unique = if DUPLICATES {
+            let unique = if DUPLICATES && !POSITIONS {
                 !V::mask_bits(value.equal(value.without_flag()))
             } else {
                 LANES_MASK
             };
-            (!same_value | (!same_extra & unique)) & self.splitting
+            let changed = (!same_value | (!same_extra & unique)) & self.splitting;
+            // The same duplicated value (its flag clear) with another copy.
+            let continued = if DUPLICATES && POSITIONS {
+                same_value & !same_extra & V::mask_bits(value.equal(value.without_flag()))
+            } else {
+                0
+            };
+            (changed, continued & changed)
         };
         self.splitting = LANES_MASK;
         let slot = self.kept;
@@ -260,6 +309,9 @@ impl<F: FnMut(usize, usize, (u32, u32), bool), const DUPLICATES: bool> WindowsOu
         // each batch.
         unsafe {
             *self.buffers.changed.get_unchecked_mut(slot) = changed as u8;
+            if POSITIONS {
+                *self.buffers.continued.get_unchecked_mut(slot) = continued as u8;
+            }
             *self.buffers.values.get_unchecked_mut(slot) = before_value.to_array();
             *self.buffers.extras.get_unchecked_mut(slot) = before_extra.to_array();
         }
@@ -273,20 +325,28 @@ impl<F: FnMut(usize, usize, (u32, u32), bool), const DUPLICATES: bool> WindowsOu
     unsafe fn flush<V: HashVector<SIMD_LANES>>(&mut self, is_last: bool, (value, extra): (V, V)) {
         let SplitsBuffers {
             changed,
+            continued,
             values,
             extras,
         } = &*self.buffers;
         let groups = changed.as_chunks::<8>().0;
+        let continued_groups = continued.as_chunks::<8>().0;
         for (word, &group) in groups.iter().take(self.kept.div_ceil(8)).enumerate() {
             // The windows past the batch's in the last group are left out.
             let windows = (self.kept - 8 * word).min(8);
             let mut bits = u64::from_le_bytes(group) & (u64::MAX >> (64 - 8 * windows));
+            let continued_bits = if POSITIONS {
+                u64::from_le_bytes(continued_groups[word])
+            } else {
+                0
+            };
             while bits != 0 {
                 let bit = bits.trailing_zeros() as usize;
                 let (slot, lane) = (8 * word + bit / 8, bit % 8);
                 let minimizer = (values[slot][lane], extras[slot][lane]);
                 let end = self.first + slot + self.skip_beginning_count;
-                (self.callback)(lane, end, minimizer, false);
+                let continues = POSITIONS && continued_bits >> bit & 1 != 0;
+                (self.callback)(lane, end, minimizer, false, continues);
                 bits &= bits - 1;
             }
         }
@@ -296,14 +356,14 @@ impl<F: FnMut(usize, usize, (u32, u32), bool), const DUPLICATES: bool> WindowsOu
             let (values, extras) = unsafe { (value.to_array(), extra.to_array()) };
             for lane in 0..SIMD_LANES {
                 let minimizer = (values[lane], extras[lane]);
-                (self.callback)(lane, self.last_index, minimizer, true);
+                (self.callback)(lane, self.last_index, minimizer, true, false);
             }
         }
     }
 }
 
 /// The queue to run on the hashes, the positions from `begin` to `end` in, for `output`.
-struct Queue<'a, O, const DUPLICATES: bool> {
+struct Queue<'a, O, const DUPLICATES: bool, const RIGHTMOST: bool> {
     size: usize,
     values: &'a mut [Batches; 2],
     extras: &'a mut [Batches; 2],
@@ -312,7 +372,9 @@ struct Queue<'a, O, const DUPLICATES: bool> {
     output: &'a mut O,
 }
 
-impl<'a, O: WindowsOutput, const DUPLICATES: bool> Queue<'a, O, DUPLICATES> {
+impl<'a, O: WindowsOutput, const DUPLICATES: bool, const RIGHTMOST: bool>
+    Queue<'a, O, DUPLICATES, RIGHTMOST>
+{
     /// With a queue's size and batches, for `count` positions, but the first
     /// `skip_beginning_count` and the last `skip_ending_count`.
     fn new(
@@ -334,12 +396,14 @@ impl<'a, O: WindowsOutput, const DUPLICATES: bool> Queue<'a, O, DUPLICATES> {
     }
 }
 
-impl<O: WindowsOutput, const DUPLICATES: bool> LanesTask<SIMD_LANES> for Queue<'_, O, DUPLICATES> {
+impl<O: WindowsOutput, const DUPLICATES: bool, const RIGHTMOST: bool> LanesTask<SIMD_LANES>
+    for Queue<'_, O, DUPLICATES, RIGHTMOST>
+{
     #[inline(always)]
     unsafe fn run<S: BaseLanes<SIMD_LANES>, V: HashVector<SIMD_LANES>>(self, seq: S, m: usize) {
         let [previous_values, current_values] = self.values;
         let [previous_extras, current_extras] = self.extras;
-        let mut consumer = QueueConsumer::<V, O, DUPLICATES> {
+        let mut consumer = QueueConsumer::<V, O, DUPLICATES, RIGHTMOST> {
             previous: (
                 previous_values.as_mut_slice(),
                 previous_extras.as_mut_slice(),
@@ -367,7 +431,7 @@ type Batch<'a> = (&'a mut [[u32; SIMD_LANES]], &'a mut [[u32; SIMD_LANES]]);
 /// The queue as the hashing loop feeds it, on the vectors `V`. Each position's canonical hash
 /// and extra go to the batch coming in; once full, with the batch before, it gives the minima of
 /// the windows its m-mers end, as the scalar queue computes them, and becomes the batch before.
-struct QueueConsumer<'a, V, O, const DUPLICATES: bool> {
+struct QueueConsumer<'a, V, O, const DUPLICATES: bool, const RIGHTMOST: bool> {
     /// The batch before: its m-mers as they came, then the minima from each to its end.
     previous: Batch<'a>,
     /// The batch coming in, `filled` m-mers so far.
@@ -393,8 +457,8 @@ struct QueueConsumer<'a, V, O, const DUPLICATES: bool> {
     output: &'a mut O,
 }
 
-impl<V: HashVector<SIMD_LANES>, O: WindowsOutput, const DUPLICATES: bool>
-    QueueConsumer<'_, V, O, DUPLICATES>
+impl<V: HashVector<SIMD_LANES>, O: WindowsOutput, const DUPLICATES: bool, const RIGHTMOST: bool>
+    QueueConsumer<'_, V, O, DUPLICATES, RIGHTMOST>
 {
     /// # Safety
     ///
@@ -436,6 +500,39 @@ impl<V: HashVector<SIMD_LANES>, O: WindowsOutput, const DUPLICATES: bool>
         }
     }
 
+    /// A window's minimum, of the minimum of its m-mers of the batch coming in and that of its
+    /// m-mers of the batch before, which come first: as the scalar queue's minimum.
+    ///
+    /// # Safety
+    ///
+    /// As [`HashVector`]'s.
+    #[inline(always)]
+    unsafe fn combine(
+        (coming_value, coming_extra): (V, V),
+        (before_value, before_extra): (V, V),
+    ) -> (V, V) {
+        unsafe {
+            let (coming_key, before_key) = (Self::key(coming_value), Self::key(before_value));
+            let (mut minimum, extra) = if RIGHTMOST {
+                let before = before_key.less(coming_key);
+                (
+                    V::select(before, before_value, coming_value),
+                    V::select(before, before_extra, coming_extra),
+                )
+            } else {
+                let coming = coming_key.less(before_key);
+                (
+                    V::select(coming, coming_value, before_value),
+                    V::select(coming, coming_extra, before_extra),
+                )
+            };
+            if DUPLICATES {
+                minimum = minimum.clear_flag(coming_key.equal(before_key));
+            }
+            (minimum, extra)
+        }
+    }
+
     /// The windows the m-mers of the current batch end, `filled` of them, with their minima:
     /// the scalar queue's loop over a batch, its branches on duplicates turned to masks.
     ///
@@ -445,9 +542,11 @@ impl<V: HashVector<SIMD_LANES>, O: WindowsOutput, const DUPLICATES: bool>
     #[inline(always)]
     unsafe fn windows_of(&mut self, is_last: bool) {
         unsafe {
-            // The scalar queue's leftmost minimum, in every lane: of an m-mer and a later one,
-            // the later only if smaller; the flag takes no part in the comparison, and two that
-            // compare equal clear it.
+            // The scalar queue's minimum, in every lane: of an m-mer and a later one, the later
+            // only if smaller (leftmost), or, here only, with `RIGHTMOST` the earlier only if
+            // smaller; the flag takes no part in the comparison, and two that compare equal clear
+            // it, on the one kept. Each choice is a strict `less` with its operands and select arms in the
+            // order the tie-break needs, so both cost the same.
             let key = Self::key;
             // The minima of the batch before, from each of its m-mers to its end. Each comes from
             // the one after, kept in registers: stored, for the windows, and not read back.
@@ -455,44 +554,51 @@ impl<V: HashVector<SIMD_LANES>, O: WindowsOutput, const DUPLICATES: bool>
             for index in (0..self.batch - 1).rev() {
                 let (mut value, extra) = self.previous_at(index);
                 let (value_key, next_key) = (key(value), key(next_value));
-                if DUPLICATES {
-                    value = value.clear_flag(value_key.equal(next_key));
+                if RIGHTMOST {
+                    if DUPLICATES {
+                        next_value = next_value.clear_flag(value_key.equal(next_key));
+                    }
+                    let earlier = value_key.less(next_key);
+                    next_value = V::select(earlier, value, next_value);
+                    next_extra = V::select(earlier, extra, next_extra);
+                } else {
+                    if DUPLICATES {
+                        value = value.clear_flag(value_key.equal(next_key));
+                    }
+                    let next = next_key.less(value_key);
+                    next_value = V::select(next, next_value, value);
+                    next_extra = V::select(next, next_extra, extra);
                 }
-                let next = next_key.less(value_key);
-                next_value = V::select(next, next_value, value);
-                next_extra = V::select(next, next_extra, extra);
                 *self.previous.0.get_unchecked_mut(index) = next_value.to_array();
                 *self.previous.1.get_unchecked_mut(index) = next_extra.to_array();
             }
             // A window's minimum: of the batch before, from the window's first m-mer, which come
             // before those of the batch coming in, up to its last.
             let (value, extra) = self.current_at(0);
-            let (before_value, before_extra) = self.previous_at(0);
-            let (value_key, before_key) = (key(value), key(before_value));
-            let coming = value_key.less(before_key);
-            let mut minimum = V::select(coming, value, before_value);
-            if DUPLICATES {
-                minimum = minimum.clear_flag(value_key.equal(before_key));
-            }
-            self.window(minimum, V::select(coming, extra, before_extra));
+            let (minimum, minimum_extra) = Self::combine((value, extra), self.previous_at(0));
+            self.window(minimum, minimum_extra);
             let (mut coming_value, mut coming_extra) = (value, extra);
             for index in 1..self.filled {
-                let (value, extra) = self.current_at(index);
-                let (before_value, before_extra) = self.previous_at(index);
+                let (mut value, extra) = self.current_at(index);
                 let (value_key, coming_key) = (key(value), key(coming_value));
-                if DUPLICATES {
-                    coming_value = coming_value.clear_flag(value_key.equal(coming_key));
+                if RIGHTMOST {
+                    if DUPLICATES {
+                        value = value.clear_flag(value_key.equal(coming_key));
+                    }
+                    let keep = coming_key.less(value_key);
+                    coming_value = V::select(keep, coming_value, value);
+                    coming_extra = V::select(keep, coming_extra, extra);
+                } else {
+                    if DUPLICATES {
+                        coming_value = coming_value.clear_flag(value_key.equal(coming_key));
+                    }
+                    let new = value_key.less(coming_key);
+                    coming_value = V::select(new, value, coming_value);
+                    coming_extra = V::select(new, extra, coming_extra);
                 }
-                let new = value_key.less(coming_key);
-                coming_value = V::select(new, value, coming_value);
-                coming_extra = V::select(new, extra, coming_extra);
-                let (coming_key, before_key) = (key(coming_value), key(before_value));
-                let coming = coming_key.less(before_key);
-                let mut minimum = V::select(coming, coming_value, before_value);
-                if DUPLICATES {
-                    minimum = minimum.clear_flag(coming_key.equal(before_key));
-                }
-                self.window(minimum, V::select(coming, coming_extra, before_extra));
+                let (minimum, minimum_extra) =
+                    Self::combine((coming_value, coming_extra), self.previous_at(index));
+                self.window(minimum, minimum_extra);
             }
             self.output.flush(is_last, self.last);
         }
@@ -511,8 +617,8 @@ impl<V: HashVector<SIMD_LANES>, O: WindowsOutput, const DUPLICATES: bool>
     }
 }
 
-impl<V: HashVector<SIMD_LANES>, O: WindowsOutput, const DUPLICATES: bool>
-    LanesConsumer<V, SIMD_LANES> for QueueConsumer<'_, V, O, DUPLICATES>
+impl<V: HashVector<SIMD_LANES>, O: WindowsOutput, const DUPLICATES: bool, const RIGHTMOST: bool>
+    LanesConsumer<V, SIMD_LANES> for QueueConsumer<'_, V, O, DUPLICATES, RIGHTMOST>
 {
     #[inline(always)]
     unsafe fn prepare(&mut self, index: usize, available: usize) -> usize {

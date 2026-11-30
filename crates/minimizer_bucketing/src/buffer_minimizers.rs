@@ -35,6 +35,11 @@ pub struct SequenceRun {
     pub position: usize,
     /// Whether the minimizer's forward strand is the canonical one.
     pub is_forward: bool,
+    /// With duplicate positions (`runs_with`), whether the run before it in the part has the same
+    /// duplicated minimizer, its copy changed at `start`, and whether the run after it has,
+    /// at `end`: splits its caller cuts so that no k-mer is in both runs' superkmers.
+    pub cut_before: bool,
+    pub cut_after: bool,
 }
 
 /// The part of a sequence a lane holds, a k-mer at least, with its windows in the buffer: those
@@ -104,6 +109,9 @@ struct LaneCursor {
     part: LanePart,
     /// The window that starts the lane's next run, counted from the lane's first.
     run_start: usize,
+    /// With duplicate positions, whether the lane's next run has the same duplicated minimizer
+    /// as the run before it.
+    continues: bool,
 }
 
 /// The SIMD minimizer queue on whole buffers, for super-k-mers of `k`-mers in windows of
@@ -143,6 +151,17 @@ impl BufferMinimizers {
     pub fn runs<const DUPLICATES: bool>(
         &mut self,
         buffer: &SequenceBuffer,
+        on_run: impl FnMut(&SequenceRun),
+    ) {
+        self.runs_with::<DUPLICATES, false>(buffer, on_run);
+    }
+
+    /// [`Self::runs`], with `DUPLICATE_POSITIONS` as the queue's `get_minimizer_splits_with`:
+    /// a duplicated minimizer's runs follow its rightmost copy, and span at most a window's
+    /// m-mers, as a unique minimizer's.
+    pub fn runs_with<const DUPLICATES: bool, const DUPLICATE_POSITIONS: bool>(
+        &mut self,
+        buffer: &SequenceBuffer,
         mut on_run: impl FnMut(&SequenceRun),
     ) {
         let descriptions = buffer.descriptions();
@@ -169,18 +188,20 @@ impl BufferMinimizers {
         };
         let mut cursors = offsets.map(|offset| LaneCursor {
             part: next_part(
-                descriptions
-                    .partition_point(|sequence| sequence.bases_start + sequence.bases_len <= offset),
+                descriptions.partition_point(|sequence| {
+                    sequence.bases_start + sequence.bases_len <= offset
+                }),
                 offset,
             ),
             run_start: 0,
+            continues: false,
         });
-        self.queue.get_minimizer_splits::<_, DUPLICATES>(
+        self.queue.get_minimizer_splits_with::<_, DUPLICATES, DUPLICATE_POSITIONS>(
             hashes,
             self.kernel,
             0,
             0,
-            |lane, end, (value, extra), is_last| {
+            |lane, end, (value, extra), is_last, continues| {
                 let cursor = &mut cursors[lane];
                 // The run's windows in the buffer: the last run ends at the lane's last window,
                 // the others where the next starts.
@@ -188,6 +209,7 @@ impl BufferMinimizers {
                 let run_start = offset + cursor.run_start;
                 let run_end = offset + end + is_last as usize;
                 cursor.run_start = end;
+                let continued = std::mem::replace(&mut cursor.continues, continues);
                 // The lane's runs come in order: the parts whose windows all come before this
                 // run are done with.
                 while cursor.part.windows_end() <= run_start {
@@ -217,6 +239,16 @@ impl BufferMinimizers {
                         position: position.clamp(part.start, part.start + part.bases - m)
                             - part.start,
                         is_forward: extra & 1 == 1,
+                        // Only where the run's own edge falls strictly inside the part: a part's
+                        // edges include their k-mers anyway.
+                        cut_before: DUPLICATE_POSITIONS
+                            && continued
+                            && start == run_start
+                            && start > part.start,
+                        cut_after: DUPLICATE_POSITIONS
+                            && continues
+                            && end == run_end
+                            && end < part.windows_end(),
                     });
                     if run_end <= part.windows_end() {
                         break;
