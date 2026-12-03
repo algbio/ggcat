@@ -64,7 +64,7 @@ fn fastq_parser(kernel: MaskKernel, keep_ident: bool) -> SequenceParser {
 
 /// The header of the current record, as written so far.
 fn ident_of(parser: &SequenceParser) -> &[u8] {
-    &parser.buffer.ident[parser.record_ident_start..]
+    &parser.writer.buffer.ident[parser.writer.record_ident_start..]
 }
 
 /// A sequence as a buffer hands it over: its header, its bases' codes, one per base, and its
@@ -168,7 +168,7 @@ fn reset_starts_each_format_at_its_first_line() {
     parser.reset(DnaSequencesFileType::FASTQ);
     assert_eq!(parser.state, ParserState::FastqHeader);
     assert!(matches!(
-        parser.buffer.format(),
+        parser.writer.buffer.format(),
         DnaSequencesFileType::FASTQ
     ));
     parser.reset(DnaSequencesFileType::FASTA);
@@ -189,13 +189,13 @@ fn reset_forgets_the_buffer_and_the_record() {
     parser.parse_data(b"@read1\nACGT\n+\nIIII\n@read2\nACGT", |_| {
         panic!("not full, not finished")
     });
-    assert_eq!(parser.buffer.len(), 1);
-    assert_eq!(parser.record_bases, 4);
+    assert_eq!(parser.writer.buffer.len(), 1);
+    assert_eq!(parser.writer.record_bases, 4);
     parser.reset(DnaSequencesFileType::FASTA);
-    assert!(parser.buffer.is_empty());
-    assert!(parser.buffer.ident().is_empty());
-    assert!(parser.buffer.bases().is_empty());
-    assert_eq!(parser.record_bases, 0);
+    assert!(parser.writer.buffer.is_empty());
+    assert!(parser.writer.buffer.ident().is_empty());
+    assert!(parser.writer.buffer.bases().is_empty());
+    assert_eq!(parser.writer.record_bases, 0);
     parser.finish(|_| panic!("forgotten"));
 }
 
@@ -291,11 +291,11 @@ fn a_fastq_record_is_added_at_the_end_of_its_sequence_and_handed_over_at_the_end
             let (first, rest) = input.split_at(BLOCK_SIZE);
             parser.parse_data(first, |_| panic!("not full"));
             // Split at its `N`.
-            assert_eq!(parser.buffer.len(), 2, "{kernel:?}");
+            assert_eq!(parser.writer.buffer.len(), 2, "{kernel:?}");
             assert_eq!(parser.state, ParserState::FastqQuality, "{kernel:?}");
-            assert_eq!(parser.record_bases, 0, "{kernel:?}");
+            assert_eq!(parser.writer.record_bases, 0, "{kernel:?}");
             // Trimmed to the byte of its last base: 9 bases from base 10 of the block.
-            assert_eq!(parser.buffer.bases().len(), 5, "{kernel:?}");
+            assert_eq!(parser.writer.buffer.bases().len(), 5, "{kernel:?}");
 
             let mut records = Vec::new();
             parser.parse_data(rest, |_| panic!("not full"));
@@ -303,7 +303,7 @@ fn a_fastq_record_is_added_at_the_end_of_its_sequence_and_handed_over_at_the_end
             let ident: &[u8] = if keep_ident { b"@read1 x" } else { b"" };
             let expected = Record::runs(ident, b"ACGTNacgt", 0);
             assert_eq!(records, expected, "{kernel:?}, keep_ident {keep_ident}");
-            assert!(parser.buffer.is_empty(), "{kernel:?}");
+            assert!(parser.writer.buffer.is_empty(), "{kernel:?}");
         }
     }
 }
@@ -314,7 +314,7 @@ fn a_fastq_record_with_no_bases_is_dropped_with_its_header() {
         let mut parser = fastq_parser(kernel, true);
         let mut records = Vec::new();
         parser.parse_data(b"@empty\n\n+\n\n@read\nAC\n+\nII\n", |_| panic!("not full"));
-        assert_eq!(parser.buffer.ident(), b"@read", "{kernel:?}");
+        assert_eq!(parser.writer.buffer.ident(), b"@read", "{kernel:?}");
         parser.finish(collect(&mut records));
         assert_eq!(records, [Record::expected(b"@read", b"AC")], "{kernel:?}");
     }
@@ -392,8 +392,8 @@ fn finish_hands_over_a_sequence_cut_by_the_end_of_the_input() {
             parser.finish(collect(&mut records));
             let bases = bases.strip_suffix(b"\r").unwrap_or(bases);
             assert_eq!(records, [Record::expected(b"@r", bases)], "{kernel:?}");
-            assert!(parser.buffer.is_empty(), "{kernel:?}");
-            assert!(parser.buffer.ident().is_empty(), "{kernel:?}");
+            assert!(parser.writer.buffer.is_empty(), "{kernel:?}");
+            assert!(parser.writer.buffer.ident().is_empty(), "{kernel:?}");
         }
     }
 }
@@ -430,7 +430,7 @@ fn finish_hands_over_nothing_but_whole_records() {
         buffer
     });
     assert_eq!(buffers, 1);
-    assert!(parser.buffer.ident().is_empty());
+    assert!(parser.writer.buffer.ident().is_empty());
 }
 
 /// `count` FASTQ reads, of 1 to `max` bases, from a fixed seed: their headers and bases.
@@ -1171,7 +1171,7 @@ fn a_record_pushed_whole_is_read_as_a_fasta_record_on_one_line() {
             from_file.finish(collect(&mut parsed));
             let mut from_memory = parser();
             for (header, bases) in &reads {
-                from_memory.push_record(header, bases, collect(&mut pushed));
+                from_memory.process_memory_record(header, bases, collect(&mut pushed));
             }
             from_memory.finish(collect(&mut pushed));
             assert_eq!(from_memory.records(), records, "{kernel:?}, {copyback:?}");
@@ -1205,7 +1205,7 @@ fn a_carriage_return_in_a_record_pushed_whole_ends_a_line() {
             let mut parser = SequenceParser::with_kernel(kernel, true, None, 0, 1 << 10, 1 << 10);
             parser.reset_for_records(DnaSequencesFileType::FASTA);
             let mut records = Vec::new();
-            parser.push_record(b">r", bases, collect(&mut records));
+            parser.process_memory_record(b">r", bases, collect(&mut records));
             parser.finish(collect(&mut records));
             assert_eq!(records, expected, "{kernel:?}, {}", bases.escape_ascii());
         }

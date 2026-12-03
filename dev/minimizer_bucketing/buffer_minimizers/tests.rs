@@ -51,7 +51,7 @@ fn buffers(
             }
         }
         bases.truncate(length);
-        parser.push_record(b">record", &bases, &mut keep);
+        parser.process_memory_record(b">record", &bases, &mut keep);
     }
     parser.finish(&mut keep);
     buffers

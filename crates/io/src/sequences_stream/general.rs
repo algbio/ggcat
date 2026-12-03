@@ -81,7 +81,7 @@ impl GenericSequencesStream for GeneralSequencesStream {
                             parser.reset_for_records(sequence.format);
                             current = Some((sequence.format, info));
                         }
-                        parser.push_record(sequence.ident_data, sequence.seq, |buffer| {
+                        parser.process_memory_record(sequence.ident_data, sequence.seq, |buffer| {
                             callback(buffer, info)
                         });
                     },
