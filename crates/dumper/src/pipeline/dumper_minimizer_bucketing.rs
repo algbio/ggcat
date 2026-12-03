@@ -302,6 +302,7 @@ impl<CX: ColorsManager> MinimizerBucketingExecutor<DumperMinimizerBucketingExecu
                     minimizer_pos: 0,
                     flags: 0,
                     rc: false,
+                    cuts: 0,
                 });
                 last_index = index + 1;
                 last_color = kmer_color;
@@ -321,6 +322,7 @@ impl<CX: ColorsManager> MinimizerBucketingExecutor<DumperMinimizerBucketingExecu
             minimizer_pos: 0,
             flags: 0,
             rc: false,
+            cuts: 0,
         });
     }
 }

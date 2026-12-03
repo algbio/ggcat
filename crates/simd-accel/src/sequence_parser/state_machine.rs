@@ -76,7 +76,7 @@ impl SequenceParser {
         stop: usize,
         block_offset: u64,
         tracker: &mut T,
-        callback: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
+        exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) -> usize {
         // Tracked, a stop inside the block cuts the block and its masks there: the pieces before
         // it end at their own line ends, the line holding it runs on past the cut, which its
@@ -100,7 +100,7 @@ impl SequenceParser {
                     };
                 }
                 ParserState::FastaLineStart { wrapped } => {
-                    self.parse_fasta_line_start(block, processed_index, wrapped, callback);
+                    self.parse_fasta_line_start(block, processed_index, wrapped, exchange_buffer);
                     if T::TRACKS {
                         let line_start = block_offset + processed_index as u64;
                         match self.state {
@@ -129,7 +129,8 @@ impl SequenceParser {
                 }
                 ParserState::FastaSequence => {
                     processed_index =
-                        match self.copy_line_blocks(block, masks, processed_index, callback) {
+                        match self.copy_line_blocks(block, masks, processed_index, exchange_buffer)
+                        {
                             Some(line_end) => {
                                 if T::TRACKS {
                                     tracker.on_sequence_line_end(
@@ -144,20 +145,24 @@ impl SequenceParser {
                         };
                 }
                 ParserState::FastaWrapped => {
-                    processed_index =
-                        match self.parse_fasta_wrapped(block, masks, processed_index, callback) {
-                            Some(line_end) => {
-                                if T::TRACKS {
-                                    tracker.on_sequence_line_end(
-                                        block_offset + line_end as u64,
-                                        self.writer.front_base,
-                                    );
-                                }
-                                self.state = ParserState::FastaLineStart { wrapped: true };
-                                masks.next_line_start(line_end)
+                    processed_index = match self.parse_fasta_wrapped(
+                        block,
+                        masks,
+                        processed_index,
+                        exchange_buffer,
+                    ) {
+                        Some(line_end) => {
+                            if T::TRACKS {
+                                tracker.on_sequence_line_end(
+                                    block_offset + line_end as u64,
+                                    self.writer.front_base,
+                                );
                             }
-                            None => block.len(),
-                        };
+                            self.state = ParserState::FastaLineStart { wrapped: true };
+                            masks.next_line_start(line_end)
+                        }
+                        None => block.len(),
+                    };
                 }
                 ParserState::FastqHeader => {
                     processed_index = match self.parse_header(block, masks, processed_index) {
@@ -170,10 +175,11 @@ impl SequenceParser {
                 }
                 ParserState::FastqSequence => {
                     processed_index =
-                        match self.copy_line_blocks(block, masks, processed_index, callback) {
+                        match self.copy_line_blocks(block, masks, processed_index, exchange_buffer)
+                        {
                             // The line end ends what is kept of the record.
                             Some(line_end) => {
-                                self.writer.end_record(callback);
+                                self.writer.end_record(exchange_buffer);
                                 self.state = ParserState::FastqPlus;
                                 masks.next_line_start(line_end)
                             }
@@ -235,7 +241,7 @@ impl SequenceParser {
         block: &[u8],
         masks: &BlockMasks,
         processed_index: usize,
-        callback: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
+        exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) -> Option<usize> {
         debug_assert!(processed_index < block.len());
         let line_end = masks.line_end_from(processed_index);
@@ -245,7 +251,7 @@ impl SequenceParser {
                 .append_line_bases(masks.two_bits, masks.non_acgt, processed_index, end);
         }
         if line_end.is_none() && self.writer.is_full() {
-            self.writer.split_record(false, callback);
+            self.writer.split_record(false, exchange_buffer);
         }
         line_end
     }
@@ -258,11 +264,11 @@ impl SequenceParser {
         block: &[u8],
         processed_index: usize,
         wrapped: bool,
-        callback: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
+        exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) {
         let first = block[processed_index];
         self.state = if first == b'>' {
-            self.writer.end_record(callback);
+            self.writer.end_record(exchange_buffer);
             ParserState::FastaHeader
         } else if first == b';' {
             ParserState::FastaComment { wrapped }
@@ -287,7 +293,7 @@ impl SequenceParser {
         block: &[u8],
         masks: &BlockMasks,
         processed_index: usize,
-        callback: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
+        exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) -> Option<usize> {
         debug_assert!(processed_index < block.len());
         let line_end = masks.line_end_from(processed_index);
@@ -297,7 +303,7 @@ impl SequenceParser {
                 .append_wrapped_bases(masks.two_bits, masks.non_acgt, processed_index, end);
         }
         if self.writer.is_full() {
-            self.writer.split_record(true, callback);
+            self.writer.split_record(true, exchange_buffer);
         }
         line_end
     }
@@ -325,20 +331,20 @@ impl SequenceParser {
     /// The end of an input, for [`Self::finish`].
     pub(super) fn end_input(
         &mut self,
-        callback: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
+        exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) {
         match self.state {
             ParserState::FastaLineStart { .. }
             | ParserState::FastaComment { .. }
             | ParserState::FastaSequence
             | ParserState::FastaWrapped
-            | ParserState::FastqSequence => self.writer.end_record(callback),
+            | ParserState::FastqSequence => self.writer.end_record(exchange_buffer),
             ParserState::FastaHeader
             | ParserState::FastqHeader
             | ParserState::FastqPlus
             | ParserState::FastqQuality => self.writer.drop_record(),
         }
-        self.writer.hand_over(callback);
+        self.writer.hand_over(exchange_buffer);
         self.writer.start_record();
     }
 

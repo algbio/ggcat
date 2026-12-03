@@ -126,7 +126,8 @@ impl Record {
     }
 }
 
-/// A callback adding the sequences of every buffer it gets to `records`, then giving it back.
+/// An `exchange_buffer` adding the sequences of every buffer it gets to `records`, then giving
+/// it back.
 fn collect(records: &mut Vec<Record>) -> impl FnMut(SequenceBuffer) -> SequenceBuffer + '_ {
     |buffer| {
         records.extend(Record::all_of(&buffer));
@@ -737,13 +738,13 @@ fn a_buffer_is_handed_over_when_nearly_full_of_bases_at_the_end_of_a_sequence() 
         parser.reset(DnaSequencesFileType::FASTQ);
         let mut records = Vec::new();
         let mut sizes = Vec::new();
-        let mut callback = |buffer: SequenceBuffer| {
+        let mut exchange_buffer = |buffer: SequenceBuffer| {
             sizes.push(buffer.bases().len());
             records.extend(buffer.sequences().map(Record::of));
             buffer
         };
-        parser.parse_data(&input, &mut callback);
-        parser.finish(&mut callback);
+        parser.parse_data(&input, &mut exchange_buffer);
+        parser.finish(&mut exchange_buffer);
         let expected: Vec<Record> = reads
             .iter()
             .map(|(header, bases)| Record::expected(header, bases))
@@ -781,7 +782,7 @@ fn a_buffer_is_handed_over_when_nearly_full_of_headers() {
 }
 
 #[test]
-fn the_callback_owns_each_buffer_and_any_it_gives_back_is_cleared() {
+fn exchange_buffer_owns_each_buffer_and_any_it_gives_back_is_cleared() {
     let reads = reads(100, 60);
     let input = fastq_of(&reads);
     let expected: Vec<Record> = reads
@@ -880,7 +881,7 @@ fn long_sequences_are_split(
             SequenceParser::with_kernel(kernel, true, Some(copyback), min_seqlen, 256, 1 << 20);
         parser.reset(format);
         let mut records = Vec::new();
-        let mut callback = |buffer: SequenceBuffer| {
+        let mut exchange_buffer = |buffer: SequenceBuffer| {
             // No record starts a whole block of bases past where the one before ended. The
             // runs of one record are apart by the bytes split at, which stay in the buffer.
             for pair in buffer.descriptions().windows(2) {
@@ -894,9 +895,9 @@ fn long_sequences_are_split(
             buffer
         };
         for chunk in input.chunks(16 * BLOCK_SIZE) {
-            parser.parse_data(chunk, &mut callback);
+            parser.parse_data(chunk, &mut exchange_buffer);
         }
-        parser.finish(&mut callback);
+        parser.finish(&mut exchange_buffer);
 
         // Each run of each read, rebuilt from its parts.
         let mut parts = records.iter().peekable();
@@ -1626,10 +1627,10 @@ fn check_buffer(
 }
 
 /// The sequences of `input` from `parser` of `config`, reset to `format` and fed slices of
-/// whole blocks of any number, none too; the problems of the buffers handed over. The callback
-/// gives back, as `random` picks for the whole input, the buffer it got; a new one, keeping
-/// each it gets; or the one it got two hand-overs before, not cleared. A buffer kept has to
-/// hold at the end what it held when handed over.
+/// whole blocks of any number, none too; the problems of the buffers handed over.
+/// `exchange_buffer` gives back, as `random` picks for the whole input, the buffer it got; a
+/// new one, keeping each it gets; or the one it got two hand-overs before, not cleared. A
+/// buffer kept has to hold at the end what it held when handed over.
 fn parse_in_slices(
     parser: &mut SequenceParser,
     config: &Config,
@@ -1642,7 +1643,7 @@ fn parse_in_slices(
     // The buffers kept, with where their sequences start in `records`.
     let mut kept: Vec<(SequenceBuffer, usize)> = Vec::new();
     let give_back = random.below(3);
-    let mut callback = |buffer: SequenceBuffer| {
+    let mut exchange_buffer = |buffer: SequenceBuffer| {
         problems.extend(check_buffer(&buffer, format, config));
         let first = records.len();
         records.extend(Record::all_of(&buffer));
@@ -1671,14 +1672,16 @@ fn parse_in_slices(
             _ => rest.len().div_ceil(BLOCK_SIZE),
         };
         let (slice, next) = rest.split_at((blocks * BLOCK_SIZE).min(rest.len()));
-        parser.parse_data(slice, &mut callback);
+        parser.parse_data(slice, &mut exchange_buffer);
         rest = next;
     }
-    parser.finish(&mut callback);
+    parser.finish(&mut exchange_buffer);
     for (buffer, first) in &kept {
         let again: Vec<Record> = Record::all_of(buffer).collect();
         if records.get(*first..*first + again.len()) != Some(&again[..]) {
-            problems.push("a buffer kept by the callback changed after it was handed over".into());
+            problems.push(
+                "a buffer kept by the exchange_buffer changed after it was handed over".into(),
+            );
         }
     }
     (records, problems)

@@ -333,6 +333,7 @@ impl<F: KmersTransformExecutorFactory> KmersTransformResplitter<F> {
                             minimizer_pos,
                             flags,
                             rc,
+                            cuts: _,
                         } = info;
 
                         sequences_count[bucket as usize] += 1;

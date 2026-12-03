@@ -19,7 +19,7 @@ use io::concurrent::temp_reads::extra_data::TempBuffer;
 use io::sequences_stream::SequenceInfo;
 use io::sequences_stream::general::{GeneralSequenceBlockData, GeneralSequencesStream};
 use io::simd::{LzMode, SequenceBuffer};
-use minimizer_bucketing::buffer_minimizers::BufferMinimizers;
+use minimizer_bucketing::buffer_minimizers::{BufferMinimizers, SequenceRun};
 use minimizer_bucketing::{
     GenericMinimizerBucketing, MinimizerBucketingCommonData, MinimizerBucketingExecutor,
     MinimizerBucketingExecutorFactory, MinimizerInputSequence, process_buffer_by_sequences,
@@ -107,7 +107,8 @@ impl SuperkmerFormat {
     /// Hands `push_sequence` the super-k-mer of the part of `sequence` from its base `offset`
     /// whose windows, of k - 1 bases, run from `last_index - 1` to `index`, as the scalar queue's
     /// split callback numbers them on that part, with its minimizer `min_hash`, its m-mer counted
-    /// from the part's start, and whether it includes the first and the last k-mer it holds.
+    /// from the part's start, and whether it includes the first and the last k-mer it holds, and
+    /// whether each of those ends is a cut at a duplicated minimizer's copy change (`cuts`).
     #[inline(always)]
     fn push<
         S: MinimizerInputSequence,
@@ -122,6 +123,7 @@ impl SuperkmerFormat {
         (last_index, index): (usize, usize),
         min_hash: (u64, MinimizerExtraData),
         (include_first, include_last): (bool, bool),
+        cuts: (bool, bool),
         (used_bits, first_bits, second_bits): (usize, usize, usize),
         push_sequence: &mut F,
     ) {
@@ -158,6 +160,7 @@ impl SuperkmerFormat {
             minimizer_pos,
             flags: ((include_first as u8) << (rc as u8)) | ((include_last as u8) << (!rc as u8)),
             rc,
+            cuts: cuts.0 as u8 | (cuts.1 as u8) << 1,
         });
     }
 }
@@ -345,6 +348,7 @@ impl<CD: MinimizerBucketingSeqColorData>
                         (last_index, index),
                         min_hash,
                         (include_first, include_last),
+                        (false, false),
                         (used_bits, first_bits, second_bits),
                         &mut push_sequence,
                     );
@@ -389,7 +393,13 @@ impl<CD: MinimizerBucketingSeqColorData>
         let (descriptions, record_indices) = (buffer.descriptions(), buffer.record_indices());
         let mut lane_infos: [AssemblerPreprocessInfo<CD>; SIMD_LANES] = Default::default();
         let mut lane_sequences = [usize::MAX; SIMD_LANES];
-        minimizers.runs::<true>(buffer, |run| {
+        // Counting LZ copies, the superkmers of a packet of a stream with copies, which the LZ
+        // queue takes, follow a duplicated minimizer's rightmost copy and are cut where it
+        // changes (`MinimizerBucketingCommonData::duplicate_positions`); every other packet's as
+        // before.
+        let duplicate_positions =
+            self.global_data.duplicate_positions && buffer.lz_packet().is_some();
+        let on_run = |run: &SequenceRun| {
             let simd_sequence = buffer.sequence(&descriptions[run.sequence]);
             let sequence = DnaSequence {
                 ident_data: simd_sequence.ident_data,
@@ -410,9 +420,23 @@ impl<CD: MinimizerBucketingSeqColorData>
             // Input sequences hold all their k-mers: no m-mer to skip at either end.
             debug_assert!(info.include_first && info.include_last);
             // As the scalar queue's split callback numbers them: the windows from the one before
-            // the run, but at the part's start, to the one after, but at its end.
+            // the run, but at the part's start, to the one after, but at its end. A cut at a
+            // duplicated minimizer's copy change, as at a part's edge, keeps the k-mer of the two
+            // windows there in the superkmer before it only, both including it: the superkmers
+            // share a window, not a k-mer, so that no k-mer is counted twice and halved by the
+            // k-mers merge (whose halving needs splits the same on both strands, which these
+            // are not). The window shared has the minimizer, so both go to the same bucket.
             let is_last = run.end == run.windows;
-            let (last_index, index) = (run.start.max(1), run.end - is_last as usize);
+            let (last_index, index) = if run.cut_before {
+                (run.start + 1, run.end - is_last as usize)
+            } else {
+                (run.start.max(1), run.end - is_last as usize)
+            };
+            if index < last_index {
+                // The run's only window is the part's last, its k-mer the superkmer before's.
+                debug_assert!(run.cut_before && is_last && run.end == run.start + 1);
+                return;
+            }
             format.push::<_, _, _, true>(
                 info,
                 sequence.seq,
@@ -422,11 +446,19 @@ impl<CD: MinimizerBucketingSeqColorData>
                     run.value as u64,
                     MinimizerExtraData::new(run.position, run.is_forward),
                 ),
-                (run.start == 0, is_last),
+                (run.start == 0 || run.cut_before, is_last || run.cut_after),
+                (run.cut_before, run.cut_after),
                 (used_bits, first_bits, second_bits),
                 &mut push_sequence,
             );
-        });
+        };
+        // Counting LZ copies, a duplicated minimizer's runs follow its rightmost copy
+        // (`MinimizerBucketingCommonData::duplicate_positions`).
+        if duplicate_positions {
+            minimizers.runs_with::<true, true>(buffer, on_run);
+        } else {
+            minimizers.runs::<true>(buffer, on_run);
+        }
         self.buffer_minimizers = Some(minimizers);
     }
 }

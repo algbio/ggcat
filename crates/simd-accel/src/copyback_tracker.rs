@@ -3,6 +3,7 @@
 //! where [`CopybackTracker::prepare_skip`] picks the part of the copy to skip, and at that
 //! part's start, where [`CopybackTracker::replay_skip`] skips it.
 
+use crate::sequence_buffer::CopyDestination;
 use crate::sequence_parser::{CopyStops, Skip, StopLine};
 use line_markings::LineMarkings;
 use lz_copyback::Copyback;
@@ -12,8 +13,8 @@ mod line_markings;
 
 /// A skip prepared at a copy's destination, see [`CopybackTracker::prepare_skip`]: the bytes
 /// `[start, end)` of the stream, which repeat those `offset` bytes before; and its margins, the
-/// bases of the copy around it, in the same record, that the parser parses: the stream's margin,
-/// or none at a record's first or last base.
+/// bases of the copy around it, in the same record, that the parser parses: see
+/// [`CopyDestination`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingSkip {
     pub(crate) start: u64,
@@ -38,6 +39,9 @@ pub struct CopybackTracker {
     /// How many bases a skip leaves to parse at each end of its copy, for the k-mers over its
     /// edges: see [`crate::sequence_parser::LzMode::copy_margin`].
     margin: u64,
+    /// Whether the stream's copies are counted: then a skip's front margin is left out only at a
+    /// record start the source shares, see [`Self::skip_start`].
+    counting: bool,
 }
 
 impl CopybackTracker {
@@ -49,19 +53,21 @@ impl CopybackTracker {
             pending: None,
             file_end: u64::MAX,
             margin: 0,
+            counting: false,
         }
     }
 
-    /// A new stream starts, each skip leaving `margin` bases to parse at each end of its copy:
-    /// the copies and lines of the stream before are forgotten, as the new stream's decoder has
-    /// a queue of its own.
-    pub fn start_stream(&mut self, margin: u32) {
+    /// A new stream starts, each skip leaving `margin` bases to parse at each end of its copy,
+    /// its copies `counting` or not: the copies and lines of the stream before are forgotten, as
+    /// the new stream's decoder has a queue of its own.
+    pub fn start_stream(&mut self, margin: u32, counting: bool) {
         self.copies.clear();
         self.next_copy = 0;
         self.lines.clear();
         self.pending = None;
         self.file_end = u64::MAX;
         self.margin = margin as u64;
+        self.counting = counting;
     }
 
     /// The stream's LZ window is at least `window` bytes, as its decoder declared it: at the
@@ -186,21 +192,40 @@ impl CopyStops for CopybackTracker {
     /// base the stream's base `bases`, in a sequence line or at the start of one, in the record
     /// of the sequence line before it if `continues`: replays the skipped lines (see
     /// [`LineMarkings::replay`]) and returns the bytes and the bases skipped. The parser goes on
-    /// where the skip ends, in a sequence line, the one the skip ends in.
-    fn replay_skip(&mut self, position: u64, bases: u64, continues: bool) -> Skip {
+    /// where the skip ends, in a sequence line, the one the skip ends in. With `destinations`,
+    /// the packet being filled's, the skip's record goes there: the packet's base range holds
+    /// its full copy, the parser handing over none inside it.
+    fn replay_skip(
+        &mut self,
+        position: u64,
+        bases: u64,
+        continues: bool,
+        destinations: Option<&mut Vec<CopyDestination>>,
+    ) -> Skip {
         let pending = self.pending.take().expect("a skip to replay");
         debug_assert_eq!(
             pending.start, position,
             "a skip replayed away from its start"
         );
         let offset = pending.offset;
-        let (_, bases_skipped) = (self.lines).replay(
+        let (source_bases, bases_skipped) = (self.lines).replay(
             pending.start - offset,
             pending.end - offset,
             offset,
             bases,
             continues,
         );
+        if let Some(destinations) = destinations {
+            destinations.push(CopyDestination {
+                start_base: bases,
+                source_start_base: source_bases,
+                bases: bases_skipped
+                    .try_into()
+                    .expect("a skip of 2^32 bases or more"),
+                margin_before: pending.margin_before,
+                margin_after: pending.margin_after,
+            });
+        }
         Skip {
             bytes: pending.end - pending.start,
             bases: bases_skipped,
@@ -258,9 +283,15 @@ impl CopybackTracker {
     /// Without the header lines, a start that is not in a source line takes the margin, as one
     /// in a comment line whose source line is not known. A margin a record starts in is cut
     /// there, the skip starting at that record's first base, which the copy holds at both ends.
+    ///
+    /// Counting, the margin is left out only at a record's first base the source shares, a
+    /// source line that starts a record: the copies' counts are taken through the source's
+    /// superkmers between the copy's edges, and the edge of a skip with no margin, its start,
+    /// has to be a superkmer's start at the source too. A record the destination starts there
+    /// while the source's goes on gets the margin in it, the skip starting that far into it.
     #[inline(always)]
     fn skip_start(&self, source_start: u64, stop: StopLine) -> Option<(u64, u64)> {
-        let margin = self.margin;
+        let (margin, counting) = (self.margin, self.counting);
         // The line the skip starts in, and whether a base of the same record comes before it at
         // the destination.
         let (mut at, record_before) = match stop {
@@ -280,9 +311,10 @@ impl CopybackTracker {
         };
         let mut start = at.start.max(source_start);
         // The margin before the skip: `margin` bases, all of the same record; none at a record's
-        // first base.
+        // first base, and counting, only at one the source shares.
+        let shared_start = start == at.start && !at.continues;
         let mut margin_before: u64 = 0;
-        if record_before {
+        if record_before || (counting && !shared_start) {
             let mut left = margin;
             loop {
                 let available = at.end - start;

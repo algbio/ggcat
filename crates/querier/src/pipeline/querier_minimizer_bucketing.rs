@@ -116,6 +116,7 @@ fn push_superkmer<
         minimizer_pos: 0,
         flags: 0,
         rc: false,
+        cuts: 0,
     });
 }
 

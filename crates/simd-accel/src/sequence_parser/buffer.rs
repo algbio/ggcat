@@ -2,8 +2,57 @@
 //! next one, writes the records' headers and bases into them, splits each record into sequences
 //! at its bytes that are not ACGT, splits a record too long for a buffer, and hands the buffers
 //! over. The state machine tells it what it parsed; it knows nothing of the parser's states.
+//!
+//! With counted LZ copies, the buffers handed over are the packets of their stream: see
+//! [`PacketStamps`].
 
 use super::*;
+use crate::sequence_buffer::LzPacketInfo;
+
+/// What the writer keeps to stamp the packets of a stream with LZ copies being counted: each
+/// buffer of a tracked input, handed over, gets its [`LzPacketInfo`] and the base coordinate of
+/// each of its sequences; the stream ends with a marker, see [`BufferWriter::send_stream_end`].
+pub(super) struct PacketStamps {
+    /// The stream, unique in the process.
+    stream: u64,
+    /// The next packet's index among the stream's.
+    next_packet: u64,
+    /// Where the next packet's base range starts: the last hand-over's front.
+    cut: u64,
+    /// The stream's LZ window, the largest given so far.
+    pub(super) window: u64,
+    /// No hand-over before the front reaches this base: a skip's region, from the stop before
+    /// it to its end margin, stays in one packet. Checked in debug builds.
+    pub(super) no_cut_before: u64,
+}
+
+impl PacketStamps {
+    /// The stamps of the stream `stream`, from its first packet.
+    pub(super) fn new(stream: u64) -> Self {
+        Self {
+            stream,
+            next_packet: 0,
+            cut: 0,
+            window: 0,
+            no_cut_before: 0,
+        }
+    }
+
+    /// The stamp of the stream's next packet, its base range from the last cut to the base
+    /// `front`, where the next one's starts: the stream's end marker if `stream_end`.
+    fn stamp(&mut self, front: u64, stream_end: bool) -> LzPacketInfo {
+        let info = LzPacketInfo {
+            stream: self.stream,
+            packet: self.next_packet,
+            base_range: self.cut..front,
+            stream_end,
+            window: self.window,
+        };
+        self.next_packet += 1;
+        self.cut = front;
+        info
+    }
+}
 
 /// The buffers a [`SequenceParser`] fills, with the current record's bookkeeping.
 pub(super) struct BufferWriter {
@@ -27,8 +76,8 @@ pub(super) struct BufferWriter {
     /// included.
     pub(super) buffer: SequenceBuffer,
     /// The buffer the next hand-over goes on in, empty: a split copies the record's header and
-    /// the bases it carries over there before handing `buffer` over. Then the buffer the
-    /// callback gives back waits here.
+    /// the bases it carries over there before handing `buffer` over. Then the buffer
+    /// `exchange_buffer` gives back waits here.
     next_buffer: SequenceBuffer,
     /// Where the current record's header starts in the buffer's `ident`: it is written there
     /// as it is parsed.
@@ -70,7 +119,11 @@ pub(super) struct BufferWriter {
     /// lines of its tracked inputs parsed since [`SequenceParser::start_stream`], and those
     /// skipped. An untracked input of the stream (a FASTQ member) counts none.
     pub(super) front_base: u64,
-    /// Whether the input being parsed is tracked, its bases counted in `front_base`: set by
+    /// The base coordinate of the current record's base `record_bases_start`, once it has one.
+    record_stream_base: u64,
+    /// With counted LZ copies, the stream's packet stamps.
+    pub(super) packets: Option<PacketStamps>,
+    /// Whether the input being parsed is tracked, its buffers stamped: set by
     /// [`SequenceParser::parse_data_tracked`], cleared at each [`Self::restart`].
     pub(super) tracked_input: bool,
 }
@@ -109,6 +162,8 @@ impl BufferWriter {
             records: 0,
             input_records: 0,
             front_base: 0,
+            record_stream_base: 0,
+            packets: None,
             tracked_input: false,
         }
     }
@@ -197,6 +252,7 @@ impl BufferWriter {
         let first_base = 4 * self.buffer.bases.len() + from;
         if self.record_bases == 0 {
             self.record_bases_start = first_base;
+            self.record_stream_base = self.front_base;
             self.run_start = first_base;
             self.count_record_if_first();
         }
@@ -263,6 +319,10 @@ impl BufferWriter {
             if self.record_indices {
                 buffer.record_indices.push(self.records - 1);
             }
+            if self.tracked_input && self.packets.is_some() {
+                let offset = (self.run_start - self.record_bases_start) as u64;
+                buffer.stream_bases.push(self.record_stream_base + offset);
+            }
             self.kept_end = end.div_ceil(4);
         }
     }
@@ -289,7 +349,7 @@ impl BufferWriter {
     #[inline(always)]
     pub(super) fn end_record(
         &mut self,
-        callback: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
+        exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) {
         if self.record_bases > 0 {
             self.flush_sequence();
@@ -303,32 +363,97 @@ impl BufferWriter {
         if bases >= self.bases_capacity - self.bases_capacity / 16
             || ident >= self.ident_capacity - self.ident_capacity / 16
         {
-            self.hand_over(callback);
+            self.hand_over(exchange_buffer);
         }
         self.start_record();
     }
 
-    /// Hands the buffer over by [`Self::give_buffer`], if it holds any sequence; else only
-    /// clears it.
+    /// Hands the buffer over by [`Self::give_buffer`], if it holds any sequence, or a skipped
+    /// copy's record; else only clears it.
     #[inline(always)]
     pub(super) fn hand_over(
         &mut self,
-        callback: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
+        exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) {
-        if self.buffer.is_empty() {
+        if self.buffer.holds_nothing() {
             self.buffer.clear();
         } else {
-            self.give_buffer(callback);
+            self.give_buffer(exchange_buffer);
         }
     }
 
-    /// Gives the buffer to `callback`, the next buffer taking its place, and keeps the one
-    /// `callback` gives back as the next, cleared and with the room [`Self::buffer_room`] says.
+    /// Whether the buffers handed over are packets, stamped: of a tracked input, with counted
+    /// LZ copies.
+    #[inline(always)]
+    pub(super) fn stamps_packets(&self) -> bool {
+        self.tracked_input && self.packets.is_some()
+    }
+
+    /// The bytes of bases the buffer can still take before a hand-over at a record's end, the
+    /// earliest one (see [`Self::end_record`]); 0 when it can take none.
+    #[inline(always)]
+    pub(super) fn room_bytes(&self) -> usize {
+        (self.bases_capacity - self.bases_capacity / 16).saturating_sub(self.buffer.bases.len())
+    }
+
+    /// Hands the buffer over at a stop, before a skip's region (see [`PacketStamps`]): a
+    /// record with bases so far is split, as at a full buffer, `shifted` if appended after
+    /// [`Self::start_shifting`]; with no copyback to split it, it stays, the buffer growing.
+    /// Else the buffer is handed over, if it holds anything, and the record starts afresh in
+    /// the next one.
     #[cold]
-    fn give_buffer(&mut self, callback: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer) {
+    pub(super) fn hand_over_at_stop(
+        &mut self,
+        shifted: bool,
+        exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
+    ) {
+        if self.record_bases > 0 {
+            if self.copyback_size.is_some() {
+                self.split_record(shifted, exchange_buffer);
+            }
+        } else {
+            self.hand_over(exchange_buffer);
+            self.start_record();
+        }
+    }
+
+    /// The end of the stream, all its inputs handed over: with counted LZ copies, its marker, an
+    /// empty packet, its range up to the front.
+    pub(super) fn send_stream_end(
+        &mut self,
+        exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
+    ) {
+        let Some(mut packets) = self.packets.take() else {
+            return;
+        };
+        debug_assert!(
+            self.buffer.holds_nothing(),
+            "a stream ending with a packet unsent"
+        );
+        self.buffer.clear();
+        self.buffer.lz = Some(packets.stamp(self.front_base, true));
+        self.give_buffer(exchange_buffer);
+    }
+
+    /// Gives the buffer to `exchange_buffer`, the next buffer taking its place, and keeps the one
+    /// `exchange_buffer` gives back as the next, cleared and with the room [`Self::buffer_room`]
+    /// says. A packet is stamped first: its range from the last cut to the front.
+    #[cold]
+    fn give_buffer(&mut self, exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer) {
+        if self.tracked_input
+            && let Some(packets) = &mut self.packets
+        {
+            debug_assert!(
+                self.front_base >= packets.no_cut_before,
+                "a hand-over at base {} inside a skip's region, up to {}",
+                self.front_base,
+                packets.no_cut_before
+            );
+            self.buffer.lz = Some(packets.stamp(self.front_base, false));
+        }
         let next = std::mem::take(&mut self.next_buffer);
         let full = std::mem::replace(&mut self.buffer, next);
-        let mut returned = callback(full);
+        let mut returned = exchange_buffer(full);
         let (bases, ident) = self.buffer_room();
         returned.prepare(self.buffer.format, bases, ident);
         self.next_buffer = returned;
@@ -348,7 +473,7 @@ impl BufferWriter {
     pub(super) fn split_record(
         &mut self,
         shifted: bool,
-        callback: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
+        exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) {
         let copyback = self.copyback_size.expect("a split with no copyback");
         if shifted {
@@ -377,14 +502,15 @@ impl BufferWriter {
         if buffer.sequences.len() == self.record_sequences {
             buffer.ident.truncate(self.record_ident_start);
         }
-        if buffer.is_empty() {
+        if buffer.holds_nothing() {
             // Nothing to hand over: the next buffer takes its place, and it waits, emptied.
             std::mem::swap(buffer, next);
             next.clear();
         } else {
-            self.give_buffer(callback);
+            self.give_buffer(exchange_buffer);
         }
         self.record_ident_start = 0;
+        self.record_stream_base += (keep_from - self.record_bases_start) as u64;
         self.record_bases_start = keep_from % 4;
         self.record_bases = end - keep_from;
         self.run_start = keep_from % 4;

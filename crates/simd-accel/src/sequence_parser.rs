@@ -7,10 +7,11 @@ use crate::masks::Neon;
 #[cfg(target_arch = "x86_64")]
 use crate::masks::{Avx2, Ssse3};
 use crate::masks::{Kernel, MaskKernel, Portable};
+use crate::sequence_buffer::CopyDestination;
 use crate::sequence_buffer::{SequenceBuffer, SequenceDescription};
 pub use blocks::BLOCK_SIZE;
 use blocks::BlockMasks;
-use buffer::BufferWriter;
+use buffer::{BufferWriter, PacketStamps};
 use state_machine::ParserState;
 use utils::dna_sequence::DnaSequencesFileType;
 
@@ -22,14 +23,20 @@ mod state_machine;
 pub const DEFAULT_BASES_CAPACITY: usize = 1 << 20;
 /// What [`SequenceParser::new`] gives a buffer: room for this many bytes of headers.
 pub const DEFAULT_IDENT_CAPACITY: usize = 256 << 10;
+/// A packet holding this many skipped copies' records is handed over at the next copy's stop:
+/// so that a stream skipped almost whole still comes in packets of a bounded size. As the
+/// records take none of the buffer's bases, this is also what bounds the records' capacity a
+/// pooled buffer keeps when cleared; except with no copyback, where a record with bases cannot
+/// be split at that stop and the buffer grows instead.
+pub const MAX_PACKET_DESTINATIONS: usize = 4 << 10;
 
 /// Parses FASTA or FASTQ input into sequences, a block of [`BLOCK_SIZE`] bytes at a time, and
 /// hands them over a [`SequenceBuffer`] at a time.
 ///
-/// The buffer goes to the callback, by value, when it is nearly full at the end of a sequence
-/// (less than 1/16 of either capacity left), when it is full in the middle of one (with a
-/// `copyback_size`), or at the end of the input. The parser goes on in its next buffer, and
-/// keeps the one the callback gives back to go on in at the hand-over after.
+/// The buffer goes to the caller's `exchange_buffer`, by value, when it is nearly full at the
+/// end of a sequence (less than 1/16 of either capacity left), when it is full in the middle of
+/// one (with a `copyback_size`), or at the end of the input. The parser goes on in its next
+/// buffer, and keeps the one `exchange_buffer` gives back to go on in at the hand-over after.
 ///
 /// The format is chosen by [`Self::reset`], before each input: FASTA until the first one.
 pub struct SequenceParser {
@@ -168,8 +175,15 @@ pub(crate) trait CopyStops {
     fn prepare_skip(&mut self, position: u64, stop: StopLine) -> Option<u64>;
 
     /// At the prepared skip's start, stream offset `position`, the stream's base `bases` next:
-    /// replays the skipped lines, and returns the bytes and the bases skipped.
-    fn replay_skip(&mut self, position: u64, bases: u64, continues: bool) -> Skip;
+    /// replays the skipped lines, the skip's record going to `destinations`, and returns the
+    /// bytes and the bases skipped.
+    fn replay_skip(
+        &mut self,
+        position: u64,
+        bases: u64,
+        continues: bool,
+        destinations: Option<&mut Vec<CopyDestination>>,
+    ) -> Skip;
 }
 
 /// The tracker of an input with no LZ copies: it never stops the parser. Of no size, so that an
@@ -198,7 +212,13 @@ impl CopyStops for NoStops {
         unreachable!("a stop with no LZ copies")
     }
 
-    fn replay_skip(&mut self, _position: u64, _bases: u64, _continues: bool) -> Skip {
+    fn replay_skip(
+        &mut self,
+        _position: u64,
+        _bases: u64,
+        _continues: bool,
+        _destinations: Option<&mut Vec<CopyDestination>>,
+    ) -> Skip {
         unreachable!("a stop with no LZ copies")
     }
 }
@@ -207,9 +227,16 @@ impl CopyStops for NoStops {
 impl SequenceParser {
     /// A new stream with LZ copies starts: its bases are counted from 0, and each copy's skip
     /// leaves `copy_margin` bases to parse at each of its ends (see
-    /// [`crate::sequence_parser::LzMode::copy_margin`]).
-    pub fn start_stream(&mut self, copy_margin: u32) {
+    /// [`crate::sequence_parser::LzMode::copy_margin`]). With `counted`, the copies are counted:
+    /// the buffers of its tracked inputs are the packets of the stream of that id, stamped (see
+    /// [`SequenceBuffer::lz_packet`]), and [`Self::send_stream_end`] ends them.
+    pub fn start_stream(&mut self, copy_margin: u32, counted: Option<u64>) {
+        debug_assert!(
+            self.writer.packets.is_none(),
+            "a stream started before the last ended"
+        );
         self.writer.front_base = 0;
+        self.writer.packets = counted.map(PacketStamps::new);
         self.stops.copy_margin = copy_margin as u64;
         self.stops.skip_end = 0;
     }
@@ -251,14 +278,21 @@ impl SequenceParser {
         position: u64,
         first: u8,
         tracker: &mut T,
-        callback: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
+        exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) -> u64 {
+        // A stop comes only in a tracked input: its packets are stamped if its copies are counted.
+        let counting = self.writer.stamps_packets();
         if !tracker.has_pending_skip() {
             let stop = self.stop_line(first);
-            tracker.prepare_skip(position, stop);
+            let padding = tracker.prepare_skip(position, stop);
             if self.state == ParserState::FastaSequence {
                 self.writer.start_shifting();
                 self.state = ParserState::FastaWrapped;
+            }
+            if let Some(padding) = padding
+                && counting
+            {
+                self.keep_skip_in_packet(padding, exchange_buffer);
             }
             return position;
         }
@@ -272,14 +306,73 @@ impl SequenceParser {
             "{:?}: a skip starting out of a sequence line",
             self.state
         );
-        let skip =
-            tracker.replay_skip(position, self.writer.front_base, self.stops.record_has_line);
-        self.writer.end_record(callback);
+        let skip = tracker.replay_skip(
+            position,
+            self.writer.front_base,
+            self.stops.record_has_line,
+            counting.then_some(&mut self.writer.buffer.copy_destinations),
+        );
+        self.writer.end_record(exchange_buffer);
         self.writer.front_base += skip.bases;
+        if counting {
+            // Its end margin, the last of its region, in the packet too.
+            let after = (self.writer.buffer.copy_destinations.last())
+                .map_or(0, |destination| destination.margin_after as u64);
+            let front = self.writer.front_base;
+            let packets = self.writer.packets.as_mut().expect("stamped packets");
+            packets.no_cut_before = front + after;
+        }
         self.stops.record_has_line = true;
         self.state = ParserState::FastaSequence;
         self.stops.skip_end = position + skip.bytes;
         self.stops.skip_end
+    }
+}
+
+/// Streams whose LZ copies are counted: their buffers are packets, see [`Self::start_stream`].
+impl SequenceParser {
+    /// The stream's LZ window is at least `window` bytes: its packets carry the largest given.
+    pub fn set_lz_window(&mut self, window: u64) {
+        if let Some(packets) = &mut self.writer.packets {
+            packets.window = packets.window.max(window);
+        }
+    }
+
+    /// The stream ends, all its inputs finished: with counted copies, its end marker goes to
+    /// `exchange_buffer`, an empty packet.
+    pub fn send_stream_end(
+        &mut self,
+        mut exchange_buffer: impl FnMut(SequenceBuffer) -> SequenceBuffer,
+    ) {
+        self.writer.send_stream_end(&mut exchange_buffer);
+    }
+
+    /// With stamped packets, keeps the region of a skip prepared `padding` bytes ahead, from the
+    /// stop to its end margin, in one packet: the buffer is handed over at the stop if it might
+    /// not take the region's bases with no hand-over (a block copied whole per 64 bases, and the
+    /// blocks cut at its ends), or if it holds [`MAX_PACKET_DESTINATIONS`] skips' records; then
+    /// no hand-over comes before the end margin is parsed.
+    #[cold]
+    fn keep_skip_in_packet(
+        &mut self,
+        padding: u64,
+        exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
+    ) {
+        let bases = (padding + self.stops.copy_margin) as usize;
+        let needed = (bases.div_ceil(BLOCK_SIZE) + 4) * (BLOCK_SIZE / 4);
+        if self.writer.room_bytes() < needed
+            || self.writer.buffer.copy_destinations.len() >= MAX_PACKET_DESTINATIONS
+        {
+            let shifted = matches!(
+                self.state,
+                ParserState::FastaWrapped
+                    | ParserState::FastaLineStart { wrapped: true }
+                    | ParserState::FastaComment { wrapped: true }
+            );
+            self.writer.hand_over_at_stop(shifted, exchange_buffer);
+        }
+        let packets = self.writer.packets.as_mut().expect("stamped packets");
+        packets.no_cut_before = u64::MAX;
     }
 }
 
@@ -406,8 +499,8 @@ impl SequenceParser {
     }
 
     /// Forgets the input parsed so far, what the buffer holds included, to start a new one of
-    /// `format`, FASTA or FASTQ. A stream with LZ copies, its base count, is left alone: it
-    /// lasts across the files of the stream.
+    /// `format`, FASTA or FASTQ. A stream with LZ copies, its base count and its packets'
+    /// stamps, are left alone: they last across the files of the stream.
     pub fn reset(&mut self, format: DnaSequencesFileType) {
         self.restart(format, ParserState::start(format));
     }
@@ -420,9 +513,12 @@ impl SequenceParser {
 
     /// Takes the next bytes of the input: a whole number of [`BLOCK_SIZE`] blocks, as io's
     /// `GenericBinaryReader` with a buffer size that is a multiple of it hands them out, with
-    /// only the last slice of the input shorter. `callback` gets the buffer whenever it is
-    /// handed over, its sequences' bases already packed two bits each, which `.into()` turns
-    /// into io's `CompressedRead`, and gives back a buffer for later: see [`SequenceBuffer`].
+    /// only the last slice of the input shorter.
+    ///
+    /// `exchange_buffer` is called at each hand-over: it takes the full buffer, by value, its
+    /// sequences' bases already packed two bits each, which `.into()` turns into io's
+    /// `CompressedRead`, and gives back an empty buffer for the parser to fill later: one it is
+    /// done with, or [`SequenceBuffer::new`]. See [`SequenceBuffer`].
     ///
     /// The kernel costs one branch per call, always taken the same way: the blocks themselves
     /// run in a loop compiled for it, which inlines it. Larger slices make that branch rarer.
@@ -433,26 +529,27 @@ impl SequenceParser {
     pub fn parse_data(
         &mut self,
         data: &[u8],
-        callback: impl FnMut(SequenceBuffer) -> SequenceBuffer,
+        exchange_buffer: impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) {
         // No copy to follow: nothing stops the parser.
-        self.parse_with_kernel(data, 0, &mut NoStops, callback);
+        self.parse_with_kernel(data, 0, &mut NoStops, exchange_buffer);
     }
 
     /// As [`Self::parse_data`], for the FASTA bytes of a stream with LZ copies: `data` starts
     /// at stream offset `offset`, and `tracker` follows the sources of the copies through the
     /// blocks as they are parsed, told where each sequence line starts and ends, see
     /// [`CopybackTracker`], which stops the parser at each copy and skips what it can. Each
-    /// block costs a compare more and each sequence line two calls.
+    /// block costs a compare more and each sequence line two calls. With counted copies (see
+    /// [`Self::start_stream`]), the buffers handed over are the stream's packets.
     pub fn parse_data_tracked(
         &mut self,
         data: &[u8],
         offset: u64,
         tracker: &mut CopybackTracker,
-        mut callback: impl FnMut(SequenceBuffer) -> SequenceBuffer,
+        mut exchange_buffer: impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) {
         self.writer.tracked_input = true;
-        self.parse_with_kernel(data, offset, tracker, &mut callback);
+        self.parse_with_kernel(data, offset, tracker, &mut exchange_buffer);
     }
 
     /// Adds a record held in memory, of header `ident` and bases `bases`, which hold no line end,
@@ -465,27 +562,27 @@ impl SequenceParser {
         &mut self,
         ident: &[u8],
         bases: &[u8],
-        mut callback: impl FnMut(SequenceBuffer) -> SequenceBuffer,
+        mut exchange_buffer: impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) {
         self.writer.append_header(ident);
         self.writer.count_record();
         self.state = ParserState::FastaSequence;
         self.last_block_ended_with_cr = false;
-        self.parse_data(bases, &mut callback);
-        self.writer.end_record(&mut callback);
+        self.parse_data(bases, &mut exchange_buffer);
+        self.writer.end_record(&mut exchange_buffer);
         self.state = ParserState::FastaLineStart { wrapped: false };
         self.ended_short = false;
     }
 
     /// Ends the input: ends the record still open, if any, and hands the buffer over to
-    /// `callback`, unless it holds no sequence. The blocks alone cannot tell where the input
+    /// `exchange_buffer`, unless it holds no sequence. The blocks alone cannot tell where the input
     /// ends: one a whole number of blocks long has no shorter last one.
     ///
     /// Only a sequence state can end with a record to add: a FASTA record's last line, or a
     /// FASTQ sequence line cut by the end of the input before its line end. Elsewhere the record
     /// either was added already or has no bases yet, and only its header is dropped.
-    pub fn finish(&mut self, mut callback: impl FnMut(SequenceBuffer) -> SequenceBuffer) {
-        self.end_input(&mut callback);
+    pub fn finish(&mut self, mut exchange_buffer: impl FnMut(SequenceBuffer) -> SequenceBuffer) {
+        self.end_input(&mut exchange_buffer);
     }
 }
 

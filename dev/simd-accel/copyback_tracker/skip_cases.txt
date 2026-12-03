@@ -3,8 +3,8 @@
 #
 # A case: `text` (\n for a line end) parsed from stream offset 0; the copy
 # `copy <destination> <offset> <len>`; the margin; the line the parser stops in at the
-# destination (`stop`); and the skip prepared there:
-# `skip <padding> <start> <end> <margin_before> <margin_after>`, or `skip none`.
+# destination (`stop`); and the skip prepared there, skipping only and counting:
+# `<mode> <padding> <start> <end> <margin_before> <margin_after>`, or `<mode> none`.
 
 case seq-bases-before
 title Sequence line, the record has bases before the stop
@@ -13,6 +13,7 @@ copy 26 19 14
 margin 3
 stop sequence bases-before
 skip 3 29 36 3 3
+count 3 29 36 3 3
 end
 
 case seq-continuing-line
@@ -22,6 +23,7 @@ copy 32 22 14
 margin 3
 stop sequence bases-before
 skip 3 35 42 3 3
+count 3 35 42 3 3
 end
 
 case seq-record-first-source-mid
@@ -31,6 +33,7 @@ copy 24 17 14
 margin 3
 stop sequence no-bases-before
 skip 0 24 34 0 3
+count 3 27 34 3 3
 end
 
 case seq-record-first-source-record-first
@@ -40,6 +43,7 @@ copy 20 17 14
 margin 3
 stop sequence no-bases-before
 skip 0 20 30 0 3
+count 0 20 30 0 3
 end
 
 case seq-record-first-source-continuing
@@ -49,6 +53,7 @@ copy 27 17 14
 margin 3
 stop sequence no-bases-before
 skip 0 27 37 0 3
+count 3 30 37 3 3
 end
 
 case seq-source-line-end
@@ -58,6 +63,7 @@ copy 24 15 10
 margin 3
 stop sequence bases-before
 skip 4 28 30 3 3
+count 4 28 30 3 3
 end
 
 case seq-source-header
@@ -67,6 +73,7 @@ copy 20 18 13
 margin 3
 stop sequence bases-before
 skip 7 27 29 3 3
+count 7 27 29 3 3
 end
 
 case comment-line-goes-on
@@ -76,6 +83,7 @@ copy 29 21 13
 margin 3
 stop comment bases-before
 skip 7 36 38 3 3
+count 7 36 38 3 3
 end
 
 case comment-header-in-copy
@@ -85,6 +93,7 @@ copy 32 24 16
 margin 3
 stop comment bases-before
 skip 7 39 44 0 3
+count 7 39 44 0 3
 end
 
 case comment-source-in-header
@@ -94,6 +103,7 @@ copy 29 20 12
 margin 3
 stop comment bases-before
 skip 6 35 37 3 3
+count 6 35 37 3 3
 end
 
 case comment-record-first
@@ -103,6 +113,7 @@ copy 26 18 13
 margin 3
 stop comment no-bases-before
 skip 4 30 35 0 3
+count 7 33 35 3 3
 end
 
 case header-source-goes-on
@@ -112,6 +123,7 @@ copy 23 15 13
 margin 3
 stop header
 skip 4 27 32 0 3
+count 7 30 32 3 3
 end
 
 case header-header-in-copy
@@ -121,6 +133,7 @@ copy 26 18 16
 margin 3
 stop header
 skip 7 33 38 0 3
+count 7 33 38 0 3
 end
 
 case margin-crosses-line-end
@@ -130,6 +143,7 @@ copy 26 17 12
 margin 3
 stop sequence bases-before
 skip 4 30 34 3 3
+count 4 30 34 3 3
 end
 
 case margin-ends-at-line-end
@@ -139,6 +153,7 @@ copy 26 18 13
 margin 3
 stop sequence bases-before
 skip 4 30 35 3 3
+count 4 30 35 3 3
 end
 
 case margin-record-starts
@@ -148,6 +163,7 @@ copy 27 21 14
 margin 3
 stop sequence bases-before
 skip 5 32 37 0 3
+count 5 32 37 0 3
 end
 
 case end-mid-line
@@ -157,6 +173,7 @@ copy 26 23 17
 margin 3
 stop sequence no-bases-before
 skip 0 26 40 0 3
+count 0 26 40 0 3
 end
 
 case end-in-comment
@@ -166,6 +183,7 @@ copy 29 26 21
 margin 3
 stop sequence no-bases-before
 skip 0 29 43 0 3
+count 0 29 43 0 3
 end
 
 case end-margin-crosses-line-start
@@ -175,6 +193,7 @@ copy 29 26 20
 margin 3
 stop sequence no-bases-before
 skip 0 29 45 0 3
+count 0 29 45 0 3
 end
 
 case end-record-starts
@@ -184,6 +203,7 @@ copy 23 20 14
 margin 3
 stop sequence no-bases-before
 skip 0 23 31 0 0
+count 0 23 31 0 0
 end
 
 case too-short
@@ -193,6 +213,7 @@ copy 16 11 5
 margin 3
 stop sequence bases-before
 skip none
+count none
 end
 
 case source-in-open-line
@@ -202,4 +223,5 @@ copy 15 10 10
 margin 3
 stop sequence bases-before
 skip 3 18 22 3 3
+count 3 18 22 3 3
 end

@@ -1,6 +1,6 @@
 use ggcat_logging::stats::StatId;
 use io::sequences_stream::SequenceInfo;
-use io::simd::{SequenceBuffer, SequenceDescription};
+use io::simd::{CopyDestination, SequenceBuffer, SequenceDescription};
 use parallel_processor::execution_manager::objects_pool::PoolObjectTrait;
 use parallel_processor::execution_manager::packet::PacketTrait;
 use std::mem::size_of;
@@ -50,5 +50,7 @@ impl<F: Clone + Sync + Send + Default + 'static> PacketTrait for MinimizerBucket
             + self.buffer.ident().len()
             + self.buffer.len() * size_of::<SequenceDescription>()
             + self.buffer.record_indices().len() * size_of::<u64>()
+            + self.buffer.stream_bases().len() * size_of::<u64>()
+            + self.buffer.copy_destinations().len() * size_of::<CopyDestination>()
     }
 }

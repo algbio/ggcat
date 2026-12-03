@@ -158,7 +158,7 @@ fn lines_go_on_in_a_mark_at_its_gap_right_after_in_bases() {
     // A gap of bytes past the widest a mark takes: another mark too.
     tracker.lines.push(LineMark::line(200, 65, 10, true));
     assert_eq!(tracker.lines.marks.len(), 4);
-    tracker.start_stream(30);
+    tracker.start_stream(30, false);
     assert!(tracker.lines.marks.is_empty());
 }
 
@@ -274,11 +274,25 @@ const SKIP_TEXT: &[u8] = b">r\nAAAAAAAAAA\nCCCCCCCCCC\nGGGGGGGGGG\n>s\nTTTTTTTTT
 
 /// The skip prepared at the copy `copy`, stopping at its destination in `stop`, with `margin`,
 /// over [`SKIP_TEXT`] closed and open: the padding and the pending skip's bytes, the same in
-/// both.
+/// both. Skipping only; see [`prepare_counting`].
 fn prepare(copy: Copyback, stop: StopLine, margin: u64) -> Option<(u64, SkipBytes)> {
+    prepare_as(copy, stop, margin, false)
+}
+
+/// As [`prepare`], counting.
+fn prepare_counting(copy: Copyback, stop: StopLine, margin: u64) -> Option<(u64, SkipBytes)> {
+    prepare_as(copy, stop, margin, true)
+}
+
+fn prepare_as(
+    copy: Copyback,
+    stop: StopLine,
+    margin: u64,
+    counting: bool,
+) -> Option<(u64, SkipBytes)> {
     let results = [true, false].map(|closed| {
         let mut tracker = CopybackTracker::new();
-        tracker.start_stream(margin as u32);
+        tracker.start_stream(margin as u32, counting);
         if closed {
             feed_lines(&mut tracker, SKIP_TEXT);
         } else {
@@ -357,6 +371,16 @@ fn a_skip_in_a_header_or_comment_line_starts_at_the_next_source_line() {
     };
     assert_eq!(prepare(whole, first, 3), Some((9, pending(109, 137, 95))));
     // A header in the copy, between the comment and the next source line, starts a record.
+    // Counting, the margin goes on where the source does not start a record: the line at 14
+    // goes on `>r` there; at 39, `>s` starts at both.
+    assert_eq!(
+        prepare_counting(whole, StopLine::Header, 3),
+        Some((12, pending(112, 137, 95)))
+    );
+    assert_eq!(
+        prepare_counting(copy(100, 70, 15), StopLine::Header, 3),
+        Some((9, pending(109, 112, 70)))
+    );
     let past_r = copy(100, 70, 15);
     assert_eq!(
         prepare(past_r, comment, 3),
@@ -423,7 +447,7 @@ fn a_skip_can_come_from_the_open_line() {
     let mut text = b">r\n".to_vec();
     text.extend((0..37).map(|i| b"ACGT"[i % 4]));
     let mut tracker = CopybackTracker::new();
-    tracker.start_stream(4);
+    tracker.start_stream(4, false);
     feed_stream(&mut tracker, &text);
     tracker.copies.push_back(copy(40, 30, 20));
     let sequence = StopLine::Sequence { bases_before: true };
@@ -431,7 +455,7 @@ fn a_skip_can_come_from_the_open_line() {
     assert_eq!(tracker.prepare_skip(40, sequence), Some(4));
     assert_eq!(tracker.pending.map(skip_bytes), Some(pending(44, 56, 30)));
     // At its start, the parser 4 bases further in the line: the line goes on over the skip.
-    let skip = tracker.replay_skip(44, 41, true);
+    let skip = tracker.replay_skip(44, 41, true, None);
     assert_eq!(
         skip,
         Skip {
@@ -575,10 +599,15 @@ impl Sim {
 }
 
 /// `text` parsed as one file of a stream with the copies `copies`, skipping what the tracker
-/// lets it with `margin`: the parser, the tracker and the bytes skipped.
-fn parse_with_skips(text: &[u8], copies: &[Copyback], margin: u64) -> (Sim, CopybackTracker, u64) {
+/// lets it with `margin`: the parser, the tracker, the bytes skipped and the skips' records.
+fn parse_with_skips(
+    text: &[u8],
+    copies: &[Copyback],
+    margin: u64,
+    counting: bool,
+) -> (Sim, CopybackTracker, u64, Vec<CopyDestination>) {
     let mut tracker = CopybackTracker::new();
-    tracker.start_stream(margin as u32);
+    tracker.start_stream(margin as u32, counting);
     tracker.copies.extend(copies.iter().copied());
     // The window: the farthest a source lies back, so that the line marks are pruned; with
     // no capacity to start with, at the few marks of a short text too.
@@ -586,7 +615,7 @@ fn parse_with_skips(text: &[u8], copies: &[Copyback], margin: u64) -> (Sim, Copy
     tracker.set_lz_window(window.unwrap_or(0));
     tracker.lines.marks = VecDeque::new();
     let mut sim = Sim::new();
-    let mut skipped = 0;
+    let (mut skipped, mut destinations) = (0, Vec::new());
     loop {
         let next = tracker.next_skip_start().min(text.len() as u64) as usize;
         sim.feed(&mut tracker, text, next);
@@ -599,7 +628,7 @@ fn parse_with_skips(text: &[u8], copies: &[Copyback], margin: u64) -> (Sim, Copy
             tracker.prepare_skip(position, stop);
         } else {
             let continues = sim.record_has_line;
-            let skip = tracker.replay_skip(position, sim.bases, continues);
+            let skip = tracker.replay_skip(position, sim.bases, continues, Some(&mut destinations));
             sim.end_sequence();
             sim.bases += skip.bases;
             sim.record_has_line = true;
@@ -610,7 +639,7 @@ fn parse_with_skips(text: &[u8], copies: &[Copyback], margin: u64) -> (Sim, Copy
     }
     sim.end_sequence();
     tracker.end_file(sim.bases);
-    (sim, tracker, skipped)
+    (sim, tracker, skipped, destinations)
 }
 
 /// Each sequence line of the marks: start, bases, length, continues its record.
@@ -632,12 +661,16 @@ fn lines(tracker: &CopybackTracker) -> Vec<(u64, u64, u32, bool)> {
 }
 
 /// Checks the parse of `text` with skips against the parse without: the same bases counted,
-/// the same lines (the last ones, those not pruned) and the same k-mers of `margin + 1` bases.
-/// Returns the bytes skipped, and whether lines were pruned.
-fn check_skips(text: &[u8], copies: &[Copyback], margin: u64) -> (u64, bool) {
-    let (full, full_tracker, _) = parse_with_skips(text, &[], margin);
-    let (sim, tracker, skipped) = parse_with_skips(text, copies, margin);
-    let context = || format!("{} {copies:?} margin {margin}", text.escape_ascii());
+/// the same lines (the last ones, those not pruned), the same k-mers of `margin + 1` bases, and
+/// records true to the full parse (see [`check_destination`]). Returns the bytes skipped, and
+/// whether lines were pruned.
+fn check_skips(text: &[u8], copies: &[Copyback], margin: u64, counting: bool) -> (u64, bool) {
+    let (full, full_tracker, ..) = parse_with_skips(text, &[], margin, counting);
+    let (sim, tracker, skipped, destinations) = parse_with_skips(text, copies, margin, counting);
+    let context = || {
+        let mode = if counting { "counting" } else { "skipping" };
+        format!("{} {copies:?} margin {margin} {mode}", text.escape_ascii())
+    };
     assert_eq!(sim.bases, full.bases, "the bases counted: {}", context());
     // The lines, not the marks: a line no sequence line follows right after takes the line end
     // of the mark before it, a guess, which can differ where it is replayed.
@@ -649,7 +682,70 @@ fn check_skips(text: &[u8], copies: &[Copyback], margin: u64) -> (u64, bool) {
     );
     let k = margin as usize + 1;
     assert!(sim.kmers(k) == full.kmers(k), "the k-mers: {}", context());
+    for destination in &destinations {
+        check_destination(&full, destination, margin, counting, &context);
+    }
     (skipped, kept.len() < all.len())
+}
+
+/// Checks the record of a skip against the parse with no skips `full`: its margins are `margin`
+/// or none; its full copy, margins included, repeats its full source base for base; at both,
+/// each margin is in the record of the skipped base next to it; and `counting`, a margin is none
+/// only at a record's start or end shared by both.
+fn check_destination(
+    full: &Sim,
+    destination: &CopyDestination,
+    margin: u64,
+    counting: bool,
+    context: &impl Fn() -> String,
+) {
+    let at = || format!("{destination:?}: {}", context());
+    let (before, after) = (
+        destination.margin_before as u64,
+        destination.margin_after as u64,
+    );
+    let bases = destination.bases as u64;
+    assert!(bases > 0, "an empty skip: {}", at());
+    assert!(
+        [0, margin].contains(&before) && [0, margin].contains(&after),
+        "the margins: {}",
+        at()
+    );
+    let full_copy =
+        |start: u64| &full.base_text[(start - before) as usize..(start + bases + after) as usize];
+    assert!(
+        full_copy(destination.start_base) == full_copy(destination.source_start_base),
+        "the full copy: {}",
+        at()
+    );
+    // Whether the bases `from..=to` are all of one record.
+    let one_record =
+        |from: u64, to: u64| !(full.record_starts.iter()).any(|&r| from < r && r <= to);
+    for start in [destination.start_base, destination.source_start_base] {
+        assert!(
+            one_record(start - before, start),
+            "the margin before: {}",
+            at()
+        );
+        assert!(
+            one_record(start + bases - 1, start + bases - 1 + after),
+            "the margin after: {}",
+            at()
+        );
+        if counting && margin > 0 {
+            let record_start = |base: u64| full.record_starts.contains(&base);
+            assert!(
+                before > 0 || record_start(start),
+                "no margin before: {}",
+                at()
+            );
+            assert!(
+                after > 0 || record_start(start + bases),
+                "no margin after: {}",
+                at()
+            );
+        }
+    }
 }
 
 #[test]
@@ -660,7 +756,7 @@ fn a_skip_replays_its_lines_as_parsed() {
     text.extend_from_within(3..61);
     let copies = [copy(64, 61, 58)];
     // From the first base, the record's first: no margin there; 3 bases at the end.
-    let (sim, tracker, skipped) = parse_with_skips(&text, &copies, 3);
+    let (sim, tracker, skipped, _) = parse_with_skips(&text, &copies, 3, false);
     assert_eq!(skipped, 54);
     assert_eq!(sim.bases, 100);
     assert_eq!(
@@ -672,7 +768,8 @@ fn a_skip_replays_its_lines_as_parsed() {
             (100, 80, 10, 2, 1, false),
         ]
     );
-    check_skips(&text, &copies, 3);
+    check_skips(&text, &copies, 3, false);
+    check_skips(&text, &copies, 3, true);
 }
 
 #[test]
@@ -750,7 +847,8 @@ fn random_skips_keep_the_lines_and_the_kmers() {
                 _ => {}
             }
         }
-        let (bytes, any_pruned) = check_skips(&text, &copies, next(7) as u64);
+        let counting = next(2) == 0;
+        let (bytes, any_pruned) = check_skips(&text, &copies, next(7) as u64, counting);
         skipped += bytes;
         total += text.len() as u64;
         pruned += any_pruned as u32;
@@ -767,9 +865,10 @@ struct SkipCase {
     text: Vec<u8>,
     copy: Copyback,
     margin: u64,
-    /// As the file writes them: the stop line, and the skip prepared.
+    /// As the file writes them: the stop line, and the skip prepared skipping only and counting.
     stop: String,
     skip: String,
+    count: String,
 }
 
 /// The cases of `skip_cases.txt`.
@@ -797,6 +896,7 @@ fn skip_cases() -> Vec<SkipCase> {
                 margin: field("margin").parse().expect("a margin"),
                 stop: field("stop"),
                 skip: field("skip"),
+                count: field("count"),
             });
             fields.clear();
             continue;
@@ -824,9 +924,9 @@ fn stop_name(stop: StopLine) -> String {
 }
 
 /// The case `case` parsed as the parser does up to its copy's destination, and the skip the
-/// tracker prepares there, as `skip_cases.txt` writes them: the stop line, and the padding,
-/// the skip's bytes and its margins, or `none`.
-fn prepared(case: &SkipCase) -> (String, String) {
+/// tracker prepares there, `counting` or not, as `skip_cases.txt` writes them: the stop line,
+/// and the padding, the skip's bytes and its margins, or `none`.
+fn prepared(case: &SkipCase, counting: bool) -> (String, String) {
     let destination = case.copy.destination as usize;
     let (source, len) = (
         destination - case.copy.offset as usize,
@@ -839,7 +939,7 @@ fn prepared(case: &SkipCase) -> (String, String) {
         case.id
     );
     let mut tracker = CopybackTracker::new();
-    tracker.start_stream(case.margin as u32);
+    tracker.start_stream(case.margin as u32, counting);
     tracker.copies.push_back(case.copy);
     let mut sim = Sim::new();
     sim.feed(&mut tracker, &case.text, destination);
@@ -864,9 +964,13 @@ fn the_documented_cases_prepare_the_skips_drawn() {
     let mut differing = Vec::new();
     let cases = skip_cases();
     for case in &cases {
-        let (stop, skip) = prepared(case);
-        if (&stop, &skip) != (&case.stop, &case.skip) {
-            differing.push(format!("case {}\nstop {stop}\nskip {skip}", case.id));
+        let (stop, skip) = prepared(case, false);
+        let (_, count) = prepared(case, true);
+        if (&stop, &skip, &count) != (&case.stop, &case.skip, &case.count) {
+            differing.push(format!(
+                "case {}\nstop {stop}\nskip {skip}\ncount {count}",
+                case.id
+            ));
         }
     }
     assert!(cases.len() >= 20, "{} cases", cases.len());

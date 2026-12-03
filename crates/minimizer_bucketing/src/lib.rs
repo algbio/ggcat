@@ -126,6 +126,10 @@ pub struct PushSequenceInfo<'a, S, F: MinimizerBucketingExecutorFactory> {
     pub minimizer_pos: u16,
     pub flags: u8,
     pub rc: bool,
+    /// In stream order, whether its first end (bit 0) and its last (bit 1) are cuts at a
+    /// duplicated minimizer's copy change ([`buffer_minimizers::SequenceRun::cut_before`]): ends
+    /// whose include flag is set, as at a part's edge, but which the bases alone decide.
+    pub cuts: u8,
 }
 
 pub trait MinimizerBucketingExecutorFactory: Sync + Send + Sized + 'static {
@@ -286,6 +290,12 @@ pub struct MinimizerBucketingCommonData<GlobalData> {
     pub second_buckets_count: BucketsCount,
     pub compaction_offsets: Vec<AtomicI64>,
     pub global_data: GlobalData,
+    /// Whether a duplicated minimizer's superkmers follow its rightmost copy and are split where
+    /// it changes, as long as a unique minimizer's at most (see `BatchMinQueueLanes`'s
+    /// `get_minimizer_splits_with`): when counting LZ copies, whose margins need superkmers of
+    /// `2k - m` bases at most. Off elsewhere, as the k-mers merge needs splits that are the same
+    /// on both strands.
+    pub duplicate_positions: bool,
 }
 
 impl<GlobalData> MinimizerBucketingCommonData<GlobalData> {
@@ -307,6 +317,7 @@ impl<GlobalData> MinimizerBucketingCommonData<GlobalData> {
                 .collect(),
             canonical,
             global_data,
+            duplicate_positions: false,
         }
     }
 }
@@ -493,43 +504,47 @@ impl<
                 .iter()
                 .map(|sequence| sequence.bases_len as u64)
                 .sum::<u64>();
-            buckets_processor.process_buffer(
-                &input_packet.stream_info,
-                input_packet.sequence_info,
-                buffer,
-                0,
-                context.common.buckets_count.normal_buckets_count_log,
-                context.common.second_buckets_count.normal_buckets_count_log,
-                |info| {
-                    let PushSequenceInfo {
-                        bucket,
-                        second_bucket,
-                        sequence,
-                        minimizer_pos,
-                        flags,
-                        extra_data,
-                        temp_buffer,
-                        rc,
-                    } = info;
-
-                    Self::write_superkmer(
-                        context,
-                        &uncompacted_buckets,
-                        &mut tmp_reads_buffer,
-                        compactor,
-                        bucket,
-                        &extra_data,
-                        temp_buffer,
-                        &CompressedReadsBucketData::new_packed_opt_rc(
+            // A stream's end marker, or a packet of skipped copies only, has no sequence.
+            if !buffer.is_empty() {
+                buckets_processor.process_buffer(
+                    &input_packet.stream_info,
+                    input_packet.sequence_info,
+                    buffer,
+                    0,
+                    context.common.buckets_count.normal_buckets_count_log,
+                    context.common.second_buckets_count.normal_buckets_count_log,
+                    |info| {
+                        let PushSequenceInfo {
+                            bucket,
+                            second_bucket,
                             sequence,
-                            flags,
-                            second_bucket as u8,
-                            rc,
                             minimizer_pos,
-                        ),
-                    );
-                },
-            );
+                            flags,
+                            extra_data,
+                            temp_buffer,
+                            rc,
+                            cuts: _,
+                        } = info;
+
+                        Self::write_superkmer(
+                            context,
+                            &uncompacted_buckets,
+                            &mut tmp_reads_buffer,
+                            compactor,
+                            bucket,
+                            &extra_data,
+                            temp_buffer,
+                            &CompressedReadsBucketData::new_packed_opt_rc(
+                                sequence,
+                                flags,
+                                second_bucket as u8,
+                                rc,
+                                minimizer_pos,
+                            ),
+                        );
+                    },
+                );
+            }
 
             context
                 .seq_count
@@ -918,14 +933,17 @@ impl GenericMinimizerBucketing {
             executor_group_address: RwLock::new(None),
             processed_files: AtomicUsize::new(0),
             total_files: input_blocks.len(),
-            common: Arc::new(MinimizerBucketingCommonData::new(
-                k,
-                m,
-                buckets_count,
-                second_buckets_count,
-                global_data,
-                !forward_only,
-            )),
+            common: Arc::new(MinimizerBucketingCommonData {
+                duplicate_positions: lz_mode == LzMode::SkipAndCount,
+                ..MinimizerBucketingCommonData::new(
+                    k,
+                    m,
+                    buckets_count,
+                    second_buckets_count,
+                    global_data,
+                    !forward_only,
+                )
+            }),
             threads_count: compute_threads_count,
             output_path: output_path.to_path_buf(),
 
