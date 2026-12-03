@@ -1,0 +1,205 @@
+# The skip cases of the copy tracker: each one is checked by the tracker's tests
+# (`the_documented_cases_prepare_the_skips_drawn`) and drawn in its figures.
+#
+# A case: `text` (\n for a line end) parsed from stream offset 0; the copy
+# `copy <destination> <offset> <len>`; the margin; the line the parser stops in at the
+# destination (`stop`); and the skip prepared there:
+# `skip <padding> <start> <end> <margin_before> <margin_after>`, or `skip none`.
+
+case seq-bases-before
+title Sequence line, the record has bases before the stop
+text >s\nACGTTGCA\nCCATGGAT\n>d\nGGTGCA\nCCATGGAT\nAC\n
+copy 26 19 14
+margin 3
+stop sequence bases-before
+skip 3 29 36 3 3
+end
+
+case seq-continuing-line
+title Sequence line's first base, the record has lines before it
+text >s\nACGTAC\nCCATGG\nTTAGCA\n>d\nGGTT\nCCATGG\nTTAGCA\n
+copy 32 22 14
+margin 3
+stop sequence bases-before
+skip 3 35 42 3 3
+end
+
+case seq-record-first-source-mid
+title A record's first base; at the source, the middle of a line
+text >s\nACGTTGCATT\nCCATGG\n>d\nTGCATT\nCCATGG\n
+copy 24 17 14
+margin 3
+stop sequence no-bases-before
+skip 0 24 34 0 3
+end
+
+case seq-record-first-source-record-first
+title A record's first base; at the source, a record's first base too
+text >s\nACGTAC\nCCATGG\n>d\nACGTAC\nCCATGG\n
+copy 20 17 14
+margin 3
+stop sequence no-bases-before
+skip 0 20 30 0 3
+end
+
+case seq-record-first-source-continuing
+title A record's first base; at the source, a line going on with its record
+text >s\nGGTTAA\nACGTAC\nCCATGG\n>d\nACGTAC\nCCATGG\n
+copy 27 17 14
+margin 3
+stop sequence no-bases-before
+skip 0 27 37 0 3
+end
+
+case seq-source-line-end
+title Sequence line; at the source, a line end
+text >s\nACGTAC\nCCATGGTT\n>d\nGG\nCCATGGTT\n
+copy 24 15 10
+margin 3
+stop sequence bases-before
+skip 4 28 30 3 3
+end
+
+case seq-source-header
+title Sequence line; at the source, a header
+text >sACG\nTTGCAGTA\n>d\nTTACG\nTTGCAGTA\n
+copy 20 18 13
+margin 3
+stop sequence bases-before
+skip 7 27 29 3 3
+end
+
+case comment-line-goes-on
+title Comment, bases before; the source line goes on in the next one
+text >s\nCCGTATTG\nACGTACGT\n>d\nGG\n;cTTG\nACGTACGT\n
+copy 29 21 13
+margin 3
+stop comment bases-before
+skip 7 36 38 3 3
+end
+
+case comment-header-in-copy
+title Comment, bases before; a header in the copy
+text >s\nCCGTATTG\n>t\nACGTACGT\n>d\nGG\n;cTTG\n>t\nACGTACGT\n
+copy 32 24 16
+margin 3
+stop comment bases-before
+skip 7 39 44 0 3
+end
+
+case comment-source-in-header
+title Comment, bases before; at the source, a header: it may lie before the copy
+text >s\nGG\n>tGTA\nACGTACGT\n>d\nGG\n;cTA\nACGTACGT\n
+copy 29 20 12
+margin 3
+stop comment bases-before
+skip 6 35 37 3 3
+end
+
+case comment-record-first
+title Comment, no bases before in the record
+text >s\nCCGTATTG\nACGTACGT\n>d\n;cTTG\nACGTACGT\n
+copy 26 18 13
+margin 3
+stop comment no-bases-before
+skip 4 30 35 0 3
+end
+
+case header-source-goes-on
+title Header; at the source, the record goes on
+text >s\nCCGTATTG\nACGTACGT\n>dTTG\nACGTACGT\n
+copy 23 15 13
+margin 3
+stop header
+skip 4 27 32 0 3
+end
+
+case header-header-in-copy
+title Header; a header in the copy
+text >s\nCCGTATTG\n>t\nACGTACGT\n>dTTG\n>t\nACGTACGT\n
+copy 26 18 16
+margin 3
+stop header
+skip 7 33 38 0 3
+end
+
+case margin-crosses-line-end
+title The front margin crosses a line end
+text >s\nACGTACGT\nTTGCAACG\n>d\nAAGT\nTTGCAACG\n
+copy 26 17 12
+margin 3
+stop sequence bases-before
+skip 4 30 34 3 3
+end
+
+case margin-ends-at-line-end
+title The front margin ends with its line
+text >s\nACGTACGT\nTTGCAACG\n>d\nAACGT\nTTGCAACG\n
+copy 26 18 13
+margin 3
+stop sequence bases-before
+skip 4 30 35 3 3
+end
+
+case margin-record-starts
+title A record starts inside the front margin
+text >s\nTTAC\n>r\nGGTTACGT\n>d\nCCTTC\n>r\nGGTTACGT\n
+copy 27 21 14
+margin 3
+stop sequence bases-before
+skip 5 32 37 0 3
+end
+
+case end-mid-line
+title The copy ends in the middle of a line
+text >s\nACGTACGT\nTTGCAACGTT\n>d\nACGTACGT\nTTGCAACGGG\n
+copy 26 23 17
+margin 3
+stop sequence no-bases-before
+skip 0 26 40 0 3
+end
+
+case end-in-comment
+title The copy ends in a comment: cropped to the last line's bases
+text >s\nACGTACGT\nTTGCAACG\n;cmx\n>d\nACGTACGT\nTTGCAACG\n;cmx\nGG\n
+copy 29 26 21
+margin 3
+stop sequence no-bases-before
+skip 0 29 43 0 3
+end
+
+case end-margin-crosses-line-start
+title The end margin crosses a line start
+text >s\nACGTACGT\nTTGCAACG\nCATT\n>d\nACGTACGT\nTTGCAACG\nCAGG\n
+copy 29 26 20
+margin 3
+stop sequence no-bases-before
+skip 0 29 45 0 3
+end
+
+case end-record-starts
+title A record starts inside the end margin
+text >s\nACGTACGT\n>r\nCATT\n>d\nACGTACGT\n>r\nCAGG\n
+copy 23 20 14
+margin 3
+stop sequence no-bases-before
+skip 0 23 31 0 0
+end
+
+case too-short
+title The margins cover the copy: no skip
+text >s\nTTACGTA\n>d\nGGACGTAC\n
+copy 16 11 5
+margin 3
+stop sequence bases-before
+skip none
+end
+
+case source-in-open-line
+title The source in the line the parser is in
+text >s\nACGTACGTTGCAGTACGTTGCAAC\n
+copy 15 10 10
+margin 3
+stop sequence bases-before
+skip 3 18 22 3 3
+end

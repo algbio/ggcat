@@ -1,6 +1,7 @@
 //! Parsing FASTA or FASTQ input a block of 64 bytes at a time, from the masks of
 //! [`crate::masks`].
 
+use crate::copyback_tracker::CopybackTracker;
 #[cfg(target_arch = "aarch64")]
 use crate::masks::Neon;
 #[cfg(target_arch = "x86_64")]
@@ -43,6 +44,22 @@ pub struct SequenceParser {
     /// Whether the last slice [`Self::parse_data`] took was not a whole number of blocks: it
     /// must have been the input's last, as the block-wise copy of FASTQ sequences relies on.
     ended_short: bool,
+    /// What its stops at the LZ copies need.
+    stops: StopState,
+}
+
+/// What the parser's stops at the LZ copies need: where the record and the last skip are, and
+/// the stream's margin. Kept up to date only in a tracked parse (see [`CopyStops::TRACKS`]).
+struct StopState {
+    /// Whether the current record has had a sequence line already: the next one continues it.
+    /// Cleared at a header line and at a new input.
+    record_has_line: bool,
+    /// How many bases each copy's skip leaves to parse at each of its ends, for the k-mers
+    /// over its edges: set by [`SequenceParser::start_stream`].
+    copy_margin: u64,
+    /// The stream offset the last skip ends at: the parser goes on from there, in the chunk
+    /// the skip starts in or a later one.
+    skip_end: u64,
 }
 
 /// How the LZ copies of the inputs are used, in the whole pipeline: chosen once for a run, from
@@ -101,6 +118,168 @@ impl LzMode {
             Self::SkipOnly => (k - 1) as u32,
             Self::SkipAndCount => (2 * k - m) as u32,
         }
+    }
+}
+
+/// Where the parser is when it stops at a copy's destination, for [`CopyStops::prepare_skip`]:
+/// the kind of line it is in, a line starting at the stop counted as that line; in a sequence or
+/// a comment line, whether its record has bases before the stop.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StopLine {
+    Sequence { bases_before: bool },
+    Comment { bases_before: bool },
+    Header,
+}
+
+/// What the parser skips at a stop, see [`CopyStops::replay_skip`]: `bytes` bytes of the
+/// stream, which hold `bases` bases.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Skip {
+    pub(crate) bytes: u64,
+    pub(crate) bases: u64,
+}
+
+/// What the parser tells a tracker of the lines it parses, and asks it at its stops, in a stream
+/// with LZ copies: [`CopybackTracker`] follows the copies, [`NoStops`] stands for none. The
+/// parser's block loop and state machine are compiled for each, the checks of a tracker that
+/// never stops the parser compiled out.
+pub(crate) trait CopyStops {
+    /// Whether the tracker can stop the parser: if not, the block loop and the state machine
+    /// neither ask it where to stop nor tell it of the lines.
+    const TRACKS: bool;
+
+    /// Where the parser stops next, as a stream offset: `u64::MAX` for nowhere.
+    fn next_skip_start(&self) -> u64;
+
+    /// A FASTA sequence line starts at stream offset `offset`, its first base the stream's base
+    /// `bases`, in the record of the sequence line before it if `continues`.
+    fn on_sequence_line_start(&mut self, offset: u64, bases: u64, continues: bool);
+
+    /// The FASTA sequence line the parser is in ends at stream offset `newline`, its line end,
+    /// after the stream's base `bases`.
+    fn on_sequence_line_end(&mut self, newline: u64, bases: u64);
+
+    /// Whether a skip is prepared: the parser's next stop is its start, not a copy's
+    /// destination.
+    fn has_pending_skip(&self) -> bool;
+
+    /// At a copy's destination, stream offset `position`, in the line `stop`: prepares the
+    /// copy's skip, if any, with the stream's margins, and returns how far ahead it starts.
+    fn prepare_skip(&mut self, position: u64, stop: StopLine) -> Option<u64>;
+
+    /// At the prepared skip's start, stream offset `position`, the stream's base `bases` next:
+    /// replays the skipped lines, and returns the bytes and the bases skipped.
+    fn replay_skip(&mut self, position: u64, bases: u64, continues: bool) -> Skip;
+}
+
+/// The tracker of an input with no LZ copies: it never stops the parser. Of no size, so that an
+/// untracked parse makes nothing.
+pub(crate) struct NoStops;
+
+impl CopyStops for NoStops {
+    const TRACKS: bool = false;
+
+    #[inline(always)]
+    fn next_skip_start(&self) -> u64 {
+        u64::MAX
+    }
+
+    #[inline(always)]
+    fn on_sequence_line_start(&mut self, _offset: u64, _bases: u64, _continues: bool) {}
+
+    #[inline(always)]
+    fn on_sequence_line_end(&mut self, _newline: u64, _bases: u64) {}
+
+    fn has_pending_skip(&self) -> bool {
+        false
+    }
+
+    fn prepare_skip(&mut self, _position: u64, _stop: StopLine) -> Option<u64> {
+        unreachable!("a stop with no LZ copies")
+    }
+
+    fn replay_skip(&mut self, _position: u64, _bases: u64, _continues: bool) -> Skip {
+        unreachable!("a stop with no LZ copies")
+    }
+}
+
+/// Streams with LZ copies: their setup, and the parser's stops and skips.
+impl SequenceParser {
+    /// A new stream with LZ copies starts: its bases are counted from 0, and each copy's skip
+    /// leaves `copy_margin` bases to parse at each of its ends (see
+    /// [`crate::sequence_parser::LzMode::copy_margin`]).
+    pub fn start_stream(&mut self, copy_margin: u32) {
+        self.writer.front_base = 0;
+        self.stops.copy_margin = copy_margin as u64;
+        self.stops.skip_end = 0;
+    }
+
+    /// The base index of the stream's next base, see [`Self::start_stream`].
+    pub fn stream_bases(&self) -> u64 {
+        self.writer.front_base
+    }
+
+    /// The line the parser is in at a stop, `first` the byte there, see [`StopLine`]: at a line
+    /// start, the line it starts, by that byte.
+    #[inline(always)]
+    fn stop_line(&self, first: u8) -> StopLine {
+        let bases_before = self.stops.record_has_line;
+        match self.state {
+            ParserState::FastaSequence | ParserState::FastaWrapped => {
+                StopLine::Sequence { bases_before: true }
+            }
+            ParserState::FastaLineStart { .. } => match first {
+                b'>' => StopLine::Header,
+                b';' => StopLine::Comment { bases_before },
+                _ => StopLine::Sequence { bases_before },
+            },
+            ParserState::FastaComment { .. } => StopLine::Comment { bases_before },
+            ParserState::FastaHeader => StopLine::Header,
+            state => unreachable!("{state:?}: only FASTA is tracked"),
+        }
+    }
+
+    /// Stops at stream offset `position`, the byte there `first`, and returns where to go on.
+    /// At a copy's destination, the tracker prepares its skip, if any, and the parser goes on
+    /// from the stop: a record copied a block at a time goes on shifted, as it cannot in the
+    /// block it was cut in. At a skip's start, the tracker skips it: the record ends there, as
+    /// the bases past the skip do not follow those before, and the parser goes on in a
+    /// sequence line where the skip ends, its record's first, with the skipped bases counted.
+    #[inline(always)]
+    fn stop_at<T: CopyStops>(
+        &mut self,
+        position: u64,
+        first: u8,
+        tracker: &mut T,
+        callback: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
+    ) -> u64 {
+        if !tracker.has_pending_skip() {
+            let stop = self.stop_line(first);
+            tracker.prepare_skip(position, stop);
+            if self.state == ParserState::FastaSequence {
+                self.writer.start_shifting();
+                self.state = ParserState::FastaWrapped;
+            }
+            return position;
+        }
+        debug_assert!(
+            matches!(
+                self.state,
+                ParserState::FastaSequence
+                    | ParserState::FastaWrapped
+                    | ParserState::FastaLineStart { .. }
+            ),
+            "{:?}: a skip starting out of a sequence line",
+            self.state
+        );
+        let skip =
+            tracker.replay_skip(position, self.writer.front_base, self.stops.record_has_line);
+        self.writer.end_record(callback);
+        self.writer.front_base += skip.bases;
+        self.stops.record_has_line = true;
+        self.state = ParserState::FastaSequence;
+        self.stops.skip_end = position + skip.bytes;
+        self.stops.skip_end
     }
 }
 
@@ -195,6 +374,11 @@ impl SequenceParser {
             state: ParserState::start(format),
             last_block_ended_with_cr: false,
             ended_short: false,
+            stops: StopState {
+                record_has_line: false,
+                copy_margin: 0,
+                skip_end: 0,
+            },
         };
         parser.reset(format);
         parser
@@ -222,7 +406,8 @@ impl SequenceParser {
     }
 
     /// Forgets the input parsed so far, what the buffer holds included, to start a new one of
-    /// `format`, FASTA or FASTQ.
+    /// `format`, FASTA or FASTQ. A stream with LZ copies, its base count, is left alone: it
+    /// lasts across the files of the stream.
     pub fn reset(&mut self, format: DnaSequencesFileType) {
         self.restart(format, ParserState::start(format));
     }
@@ -250,7 +435,24 @@ impl SequenceParser {
         data: &[u8],
         callback: impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) {
-        self.parse_with_kernel(data, callback);
+        // No copy to follow: nothing stops the parser.
+        self.parse_with_kernel(data, 0, &mut NoStops, callback);
+    }
+
+    /// As [`Self::parse_data`], for the FASTA bytes of a stream with LZ copies: `data` starts
+    /// at stream offset `offset`, and `tracker` follows the sources of the copies through the
+    /// blocks as they are parsed, told where each sequence line starts and ends, see
+    /// [`CopybackTracker`], which stops the parser at each copy and skips what it can. Each
+    /// block costs a compare more and each sequence line two calls.
+    pub fn parse_data_tracked(
+        &mut self,
+        data: &[u8],
+        offset: u64,
+        tracker: &mut CopybackTracker,
+        mut callback: impl FnMut(SequenceBuffer) -> SequenceBuffer,
+    ) {
+        self.writer.tracked_input = true;
+        self.parse_with_kernel(data, offset, tracker, &mut callback);
     }
 
     /// Adds a record held in memory, of header `ident` and bases `bases`, which hold no line end,

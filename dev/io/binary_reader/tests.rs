@@ -58,6 +58,7 @@ impl Recorded {
             BinaryEvent::ChunkWithCopybacks { chunk, offset, .. } => {
                 self.chunk(chunk, Some(offset))
             }
+            BinaryEvent::WindowGrown { .. } => {}
         }
         self.events += 1;
     }

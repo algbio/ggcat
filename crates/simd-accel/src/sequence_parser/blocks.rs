@@ -1,5 +1,5 @@
 //! The block loop of [`SequenceParser`]: the per-kernel entry points, compiled for each
-//! kernel, and the loop over the blocks of a slice.
+//! kernel, and the loop over the blocks of a slice, with the tracker's stops and skips.
 
 use super::*;
 
@@ -74,13 +74,25 @@ impl BlockMasks {
         // Shifted twice, as `line_end` can be the last bit.
         line_end + 1 + ((self.skipped_line_feeds >> line_end >> 1) & 1) as usize
     }
+
+    /// The masks of the block cut at byte `limit`, where a skip starts, below [`BLOCK_SIZE`]:
+    /// no line end from there on.
+    #[inline(always)]
+    pub(super) fn cut_at(&self, limit: usize) -> Self {
+        Self {
+            line_ends: self.line_ends & !(u64::MAX << limit),
+            ..*self
+        }
+    }
 }
 
 impl SequenceParser {
     #[inline(always)]
-    pub(super) fn parse_with_kernel(
+    pub(super) fn parse_with_kernel<T: CopyStops>(
         &mut self,
         data: &[u8],
+        offset: u64,
+        tracker: &mut T,
         callback: impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) {
         assert!(
@@ -91,72 +103,160 @@ impl SequenceParser {
         match self.kernel {
             // SAFETY: `new` and `with_kernel` keep only a kernel this CPU supports.
             #[cfg(target_arch = "x86_64")]
-            MaskKernel::Avx2 => unsafe { self.parse_blocks_avx2(data, callback) },
+            MaskKernel::Avx2 => unsafe {
+                self.parse_blocks_avx2::<T>(data, offset, tracker, callback)
+            },
             #[cfg(target_arch = "x86_64")]
-            MaskKernel::Ssse3 => unsafe { self.parse_blocks_ssse3(data, callback) },
+            MaskKernel::Ssse3 => unsafe {
+                self.parse_blocks_ssse3::<T>(data, offset, tracker, callback)
+            },
             #[cfg(target_arch = "aarch64")]
-            MaskKernel::Neon => unsafe { self.parse_blocks_neon(data, callback) },
+            MaskKernel::Neon => unsafe {
+                self.parse_blocks_neon::<T>(data, offset, tracker, callback)
+            },
             // SAFETY: the portable kernel runs anywhere.
-            MaskKernel::Portable => unsafe { self.parse_blocks::<Portable>(data, callback) },
+            MaskKernel::Portable => unsafe {
+                self.parse_blocks::<Portable, T>(data, offset, tracker, callback)
+            },
         }
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    pub(super) fn parse_blocks_avx2(
+    pub(super) fn parse_blocks_avx2<T: CopyStops>(
         &mut self,
         data: &[u8],
+        offset: u64,
+        tracker: &mut T,
         callback: impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) {
         // SAFETY: this function only runs where AVX2 is enabled.
-        unsafe { self.parse_blocks::<Avx2>(data, callback) }
+        unsafe { self.parse_blocks::<Avx2, T>(data, offset, tracker, callback) }
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "ssse3")]
-    pub(super) fn parse_blocks_ssse3(
+    pub(super) fn parse_blocks_ssse3<T: CopyStops>(
         &mut self,
         data: &[u8],
+        offset: u64,
+        tracker: &mut T,
         callback: impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) {
         // SAFETY: this function only runs where SSSE3 is enabled.
-        unsafe { self.parse_blocks::<Ssse3>(data, callback) }
+        unsafe { self.parse_blocks::<Ssse3, T>(data, offset, tracker, callback) }
     }
 
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
-    pub(super) fn parse_blocks_neon(
+    pub(super) fn parse_blocks_neon<T: CopyStops>(
         &mut self,
         data: &[u8],
+        offset: u64,
+        tracker: &mut T,
         callback: impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) {
         // SAFETY: this function only runs where NEON is enabled.
-        unsafe { self.parse_blocks::<Neon>(data, callback) }
+        unsafe { self.parse_blocks::<Neon, T>(data, offset, tracker, callback) }
     }
 
-    /// The block loop, compiled into each of the functions above for its kernel.
+    /// The block loop, compiled into each of the functions above for its kernel and for
+    /// `tracker`'s type, `tracker` told of the blocks at stream offset `offset` on.
     ///
     /// Each block is parsed by [`Self::parse_block_range`], from where the previous block left
-    /// the line it ends in.
+    /// the line it ends in. Untracked ([`NoStops`]), that is the whole loop.
+    ///
+    /// Tracked, the parser also stops at [`CopyStops::next_skip_start`]: it parses up to
+    /// it (or, when it lies in bytes not parsed, stops at the first piece past it), and goes on
+    /// as [`Self::stop_at`] says: from the stop, at a copy's destination; where the skip ends, at
+    /// a skip's start, in a new sequence: later in the block, in a later block of the chunk, or
+    /// in a later chunk (see `skip_end`). A block that holds no stop costs one compare.
     ///
     /// # Safety
     ///
     /// The CPU must support `K`.
     #[inline(always)]
-    pub(super) unsafe fn parse_blocks<K: Kernel>(
+    pub(super) unsafe fn parse_blocks<K: Kernel, T: CopyStops>(
         &mut self,
         data: &[u8],
+        offset: u64,
+        tracker: &mut T,
         mut callback: impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) {
         let mut carry = self.last_block_ended_with_cr;
-        for block in data.chunks(BLOCK_SIZE) {
+        // The block to parse next, and where it starts when a skip ends in it.
+        let (mut block_index, mut resume_index): (usize, Option<usize>) = (0, None);
+        if T::TRACKS && self.stops.skip_end > offset {
+            // A skip from an earlier chunk, over this one or ending in it.
+            let resume = self.stops.skip_end - offset;
+            if resume >= data.len() as u64 {
+                self.last_block_ended_with_cr = false;
+                return;
+            }
+            carry = false;
+            let resume = resume as usize;
+            (block_index, resume_index) = (resume / BLOCK_SIZE, Some(resume % BLOCK_SIZE));
+        }
+        while block_index * BLOCK_SIZE < data.len() {
+            let block_start = block_index * BLOCK_SIZE;
+            let block = &data[block_start..data.len().min(block_start + BLOCK_SIZE)];
+            let block_offset = offset + block_start as u64;
+            let block_end = block_offset + block.len() as u64;
             // SAFETY: the caller's.
-            let masks = unsafe { BlockMasks::of::<K>(block, carry) };
+            let mut masks = unsafe { BlockMasks::of::<K>(block, carry) };
             carry = block.last() == Some(&b'\r');
-            // Past a `\n` right after the `\r` that ended the previous block: that `\r` ended the
-            // line, and set the next state already.
-            let processed_index = (masks.skipped_line_feeds & 1) as usize;
-            self.parse_block_range(block, &masks, processed_index, &mut callback);
+            // Where a skip ended in the block, or past a `\n` right after the `\r` that
+            // ended the previous block: that `\r` ended the line, and set the next state
+            // already.
+            let mut processed_index = match resume_index.take() {
+                Some(index) if T::TRACKS => index,
+                _ => (masks.skipped_line_feeds & 1) as usize,
+            };
+
+            let next_stop = if T::TRACKS {
+                tracker.next_skip_start()
+            } else {
+                u64::MAX
+            };
+            // A stop behind the block, in bytes not parsed, is taken at its first piece; one past
+            // it leaves the block whole.
+            let stop = if T::TRACKS {
+                next_stop.clamp(block_offset, block_end) - block_offset
+            } else {
+                block.len() as u64
+            };
+
+            processed_index = self.parse_block_range::<T>(
+                block,
+                &mut masks,
+                processed_index,
+                stop as usize,
+                block_offset,
+                tracker,
+                &mut callback,
+            );
+
+            if T::TRACKS && processed_index < block.len() {
+                // Stopped: at the stop, parsed up to it; or, a stop behind the block, at its
+                // first piece.
+                let position = next_stop.max(block_offset + processed_index as u64);
+                let first = block[(position - block_offset) as usize];
+                let resume = self.stop_at(position, first, tracker, &mut callback);
+                // On from the stop or where the skip ends, in this chunk or a later one, its
+                // block's masks made again, whole: the cut dropped their line ends past the
+                // stop. Right after a base or at a line end, never past a `\r` whose `\n` would
+                // start the block.
+                let resume = (resume - offset) as usize;
+                carry = false;
+                if resume >= data.len() {
+                    // Skipped to the chunk's end or past it: on in a later chunk.
+                    break;
+                }
+                (block_index, resume_index) = (resume / BLOCK_SIZE, Some(resume % BLOCK_SIZE));
+                continue;
+            }
+
+            block_index += 1;
         }
         self.last_block_ended_with_cr = carry;
     }

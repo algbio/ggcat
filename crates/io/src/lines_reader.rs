@@ -128,6 +128,7 @@ impl LinesReader {
                 after_carriage_return = false;
                 current = Some(new_file(name));
             }
+            BinaryEvent::WindowGrown { .. } => {}
             BinaryEvent::Chunk(chunk) | BinaryEvent::ChunkWithCopybacks { chunk, .. } => {
                 let state = current.as_mut().expect("chunks come after their file path");
                 line_pending = Self::ends_mid_line(chunk);

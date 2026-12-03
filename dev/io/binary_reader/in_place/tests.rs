@@ -2,6 +2,17 @@ use super::super::Copyback;
 use super::super::tests::{archive, copybacks_settings, encoded, readers, sample};
 use super::*;
 
+/// [`OffsetBase::New`] as the recorded files keep it: its window left out, see [`without_window`].
+const NEW: OffsetBase = OffsetBase::New { window: 0 };
+
+/// `base` with the window of a [`OffsetBase::New`] left out, for comparisons.
+fn without_window(base: OffsetBase) -> OffsetBase {
+    match base {
+        OffsetBase::New { .. } => NEW,
+        base => base,
+    }
+}
+
 /// The bytes an [`InPlace`] handed out, and the blocks it copied into its side buffer.
 #[derive(Default)]
 pub(super) struct Probe {
@@ -202,22 +213,32 @@ fn read_checked(
     let mut current = None;
     // The copybacks of the stream taken out so far, merged.
     let mut taken: Vec<Copyback> = Vec::new();
+    // The stream's window as announced so far: 0 at its start until a header declares it (an xz
+    // block's, a zstd frame's), which comes before the bytes it decodes.
+    let mut announced = 0;
     reader
         .read_file(path, |event| match event {
             BinaryEvent::FilePath { name, base, .. } => {
-                if base == OffsetBase::New {
+                if let OffsetBase::New { window } = base {
                     current = Some(current.map_or(0, |index| index + 1));
                     taken.clear();
+                    announced = window;
                 }
-                files.push((name.unwrap().to_owned(), base, Vec::new()));
+                files.push((name.unwrap().to_owned(), without_window(base), Vec::new()));
+            }
+            BinaryEvent::WindowGrown { window } => {
+                assert!(window > announced, "a window announced that did not grow");
+                announced = window;
             }
             BinaryEvent::Chunk(chunk) => files.last_mut().unwrap().2.extend_from_slice(chunk),
             BinaryEvent::ChunkWithCopybacks {
                 chunk,
                 offset,
                 copybacks,
+                ..
             } => {
                 let stream = current.expect("a chunk with copybacks first");
+                assert!(announced > 0, "a chunk with copybacks before its window");
                 let (bytes, all) = &streams[stream];
                 let chains = &stream_chains[stream];
                 let start = offset as usize;
@@ -315,7 +336,7 @@ fn chunks_come_with_every_copyback_copying_them() {
             std::fs::write(&path, encoded(name, &data)).unwrap();
             let files = read_checked(&mut reader, &path, &[stream(name, &data)]);
             let path = path.to_str().unwrap().to_owned();
-            assert!(files == [(path, OffsetBase::New, data.clone())], "{name}");
+            assert!(files == [(path, NEW, data.clone())], "{name}");
 
             // Only the blocks split where the ring wraps around are copied.
             let in_place = &mut reader.in_place;
@@ -360,7 +381,7 @@ fn members_of_a_compressed_archive_share_its_stream() {
             };
             // The bytes of a compressed member are not the archive's.
             let expected = [
-                member("a.fa", OffsetBase::New, &a),
+                member("a.fa", NEW, &a),
                 member("b.fa.gz", OffsetBase::None, &b),
                 member("inner.tar:c.fa", OffsetBase::Continued, &c),
                 member("inner.tar:d.fa", OffsetBase::Continued, &d),
@@ -415,15 +436,15 @@ fn compressed_members_of_other_archives_start_streams_of_their_own() {
         )
     };
     let expected = [
-        member("x.fa.xz", OffsetBase::New, 0),
-        member("y.fa.zst", OffsetBase::New, 1),
+        member("x.fa.xz", NEW, 0),
+        member("y.fa.zst", NEW, 1),
         member("z.fa", OffsetBase::None, 2),
-        member("w.fa.lz4", OffsetBase::New, 3),
-        member("v.fa.gz", OffsetBase::New, 4),
-        member("inner.tar.xz:p.fa", OffsetBase::New, 5),
+        member("w.fa.lz4", NEW, 3),
+        member("v.fa.gz", NEW, 4),
+        member("inner.tar.xz:p.fa", NEW, 5),
         member("inner.tar.xz:q.fa", OffsetBase::Continued, 6),
         member("inner.tar.xz:r.fa.gz", OffsetBase::None, 7),
-        member("other.tar.bz2:s.fa.zst", OffsetBase::New, 8),
+        member("other.tar.bz2:s.fa.zst", NEW, 8),
         member("other.tar.bz2:t.fa", OffsetBase::None, 9),
     ];
     for buffer_size in [None, Some(4096)] {
@@ -451,7 +472,7 @@ fn the_bytes_before_an_error_are_handed_out() {
                     BinaryEvent::Chunk(chunk) | BinaryEvent::ChunkWithCopybacks { chunk, .. } => {
                         bytes.extend_from_slice(chunk)
                     }
-                    BinaryEvent::FilePath { .. } => {}
+                    BinaryEvent::FilePath { .. } | BinaryEvent::WindowGrown { .. } => {}
                 });
                 assert!(result.is_err(), "{name}: the truncation went unnoticed");
                 assert!(!bytes.is_empty() && data.starts_with(&bytes), "{name}");
@@ -494,7 +515,7 @@ fn files_ruled_out_get_no_copybacks() {
             (format!("{}:{member}", path.display()), base, data.clone())
         };
         let expected = [
-            member("a.fa", OffsetBase::New, &a),
+            member("a.fa", NEW, &a),
             member("b.fq", OffsetBase::None, &b),
             member("c.fa", OffsetBase::Continued, &c),
         ];
@@ -521,7 +542,7 @@ fn files_that_compress_too_little_get_no_copybacks() {
     for extension in ["gz", "lz4", "xz", "zst"] {
         for (kind, data, base) in [
             ("incompressible", &incompressible, OffsetBase::None),
-            ("compressible", &compressible, OffsetBase::New),
+            ("compressible", &compressible, NEW),
         ] {
             let name = format!("{kind}.fa.{extension}");
             let path = directory.join(&name);
@@ -540,7 +561,7 @@ fn files_that_compress_too_little_get_no_copybacks() {
     let path = directory.join("input.tar");
     std::fs::write(&path, archive(&members)).unwrap();
     let streams: Vec<_> = (expected.iter())
-        .filter(|(_, base, _)| *base == OffsetBase::New)
+        .filter(|(_, base, _)| *base == NEW)
         .map(|(name, _, data)| stream(name, data))
         .collect();
     let mut reader = GenericBinaryReader::new(Some(4096), Some(settings));

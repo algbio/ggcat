@@ -5,6 +5,7 @@ use crate::binary_reader::{
     BinaryEvent, CHUNK_BLOCK, CopybacksSettings, GenericBinaryReader, OffsetBase, is_archive,
 };
 
+use simd_accel::copyback_tracker::CopybackTracker;
 use simd_accel::masks::MaskKernel;
 use simd_accel::sequence_parser::BLOCK_SIZE;
 use std::path::Path;
@@ -40,6 +41,8 @@ pub struct SimdSequencesReader {
     kernel: MaskKernel,
     /// The copybacks of an input whose [`LzMode`] uses its LZ copies.
     copybacks_settings: CopybacksSettings,
+    /// The LZ copies of the stream being read, with copybacks.
+    tracker: CopybackTracker,
 }
 
 /// The copybacks the pipeline reads its inputs with, when its [`LzMode`] uses them: those of
@@ -57,9 +60,10 @@ pub fn pipeline_copybacks_settings() -> CopybacksSettings {
 
 impl SimdSequencesReader {
     /// A reader of the sequences of its inputs, which uses their LZ copies as each input's
-    /// [`ParserSettings::lz_mode`] says, with [`pipeline_copybacks_settings`]. No copy is
-    /// followed yet: the copybacks of every file are only dropped as the reader gets past them,
-    /// so that their queue does not grow.
+    /// [`ParserSettings::lz_mode`] says, with [`pipeline_copybacks_settings`]. With
+    /// [`LzMode::SkipOnly`] it follows the sources of the copies of their FASTA files as it
+    /// parses them (see [`CopybackTracker`]); any other file's copybacks are only dropped as the
+    /// reader gets past them, so that their queue does not grow.
     pub fn new() -> Self {
         Self::with_copybacks(pipeline_copybacks_settings())
     }
@@ -75,6 +79,7 @@ impl SimdSequencesReader {
                 accepts_file: is_fasta,
                 ..copybacks
             },
+            tracker: CopybackTracker::new(),
         }
     }
 
@@ -93,6 +98,9 @@ impl SimdSequencesReader {
     /// `min_seqlen` are left out. Returns how many records the source held, as
     /// [`SequenceParser::records`] counts them: the record indices, if asked for, go on across
     /// the members of an archive.
+    ///
+    /// With [`LzMode::SkipOnly`], the parser skips the copies of the FASTA files it can. The
+    /// sequences after a skip have no header, and the count of records is not exact.
     ///
     /// [`SequencesReader::process_file_extended`]: crate::sequences_reader::SequencesReader::process_file_extended
     pub fn process_file_extended<F: FnMut(SequenceBuffer) -> SequenceBuffer>(
@@ -130,19 +138,39 @@ impl SimdSequencesReader {
         let mut parser = settings.parser(self.kernel);
         // Whether the file being read is a sequence file the parser reads, not one skipped.
         let mut parsing = false;
+        // Whether it is a FASTA file with copybacks, whose copies are followed.
+        let mut tracking = false;
+        // A tracked file always comes after a stream's start (`OffsetBase::New`), which starts
+        // the tracker's.
+        let tracker = &mut self.tracker;
 
         let result = self.reader.read_file(source, |event| match event {
-            BinaryEvent::FilePath { name, base, .. } => {
-                // The previous file is finished before the next one starts.
-                if parsing {
+            BinaryEvent::FilePath {
+                name,
+                base,
+                end_offset,
+            } => {
+                // The previous file is finished before the next one starts, a tracked one's lines
+                // too.
+                if tracking {
+                    tracker.end_file(parser.stream_bases());
                     parser.finish(&mut func);
+                } else if parsing {
+                    parser.finish(&mut func);
+                }
+                if let OffsetBase::New { window } = base {
+                    tracker.start_stream(settings.copy_margin);
+                    parser.start_stream(settings.copy_margin);
+                    tracker.set_lz_window(window);
                 }
                 let name = name.unwrap_or_default();
                 let format = DnaSequencesFileType::from_name(name);
                 // Only FASTA files get copybacks, see `with_copybacks`.
-                debug_assert!(
-                    base == OffsetBase::None || format == Some(DnaSequencesFileType::FASTA)
-                );
+                tracking = base != OffsetBase::None;
+                debug_assert!(!tracking || format == Some(DnaSequencesFileType::FASTA));
+                if tracking {
+                    tracker.start_file(end_offset);
+                }
                 parsing = match format {
                     Some(format @ (DnaSequencesFileType::FASTA | DnaSequencesFileType::FASTQ)) => {
                         parser.reset(format);
@@ -157,22 +185,30 @@ impl SimdSequencesReader {
                     }
                     None => panic!("Cannot recognize file type of '{}'", source.display()),
                 };
+                debug_assert!(parsing || !tracking);
             }
             BinaryEvent::Chunk(chunk) => {
                 if parsing {
                     parser.parse_data(chunk, &mut func);
                 }
             }
+            BinaryEvent::WindowGrown { window } => {
+                tracker.set_lz_window(window);
+            }
             BinaryEvent::ChunkWithCopybacks {
-                chunk, copybacks, ..
+                chunk,
+                offset,
+                copybacks,
             } => {
-                // No copy is followed yet: the copies found since the last chunk are dropped,
-                // and the chunk parsed whole.
-                copybacks.clear();
-                parser.parse_data(chunk, &mut func);
+                debug_assert!(tracking);
+                tracker.process_copybacks(copybacks, offset, chunk.len());
+                parser.parse_data_tracked(chunk, offset, tracker, &mut func);
             }
         });
-        if parsing {
+        if tracking {
+            tracker.end_file(parser.stream_bases());
+            parser.finish(&mut func);
+        } else if parsing {
             parser.finish(&mut func);
         }
         if let Err(error) = result {
@@ -188,3 +224,7 @@ impl SimdSequencesReader {
         parser.records()
     }
 }
+
+#[cfg(test)]
+#[path = "../../../dev/io/simd/tests.rs"]
+mod tests;

@@ -56,20 +56,38 @@ impl ParserState {
 }
 
 impl SequenceParser {
-    /// Parses `block` from `processed_index` to its end, a piece at a time: by the state the
-    /// parser is in, up to where its own part ends, which sets the next state. A block can hold
-    /// several pieces, such as the end of a header, the pick of the next line's state at its
-    /// first byte, a piece of no bytes, and the start of its sequence. Each state returns where
-    /// it stopped: past its line end, or the end of the block. Returns where it stopped: the end
-    /// of the block, or past it, after the `\n` of a `\r\n` it splits.
+    /// Parses `block`, at stream offset `block_offset`, from `processed_index` to its end, a
+    /// piece at a time: by the state the parser is in, up to where its own part ends, which
+    /// sets the next state. A block can hold several pieces, such as the end of a header, the
+    /// pick of the next line's state at its first byte, a piece of no bytes, and the start of
+    /// its sequence. Each state returns where it stopped: past its line end, or the end of the
+    /// block. Tracked ([`CopyStops::TRACKS`]), `tracker` is told where each FASTA sequence line
+    /// starts and ends; and with a `stop` inside the block, a byte where a skip starts, it
+    /// parses up to it only, on the block cut there and `masks` cut in place (`stop` is ignored
+    /// untracked). Returns where it stopped: the cut, the end of the block, or past them, after
+    /// the `\n` of a `\r\n` they split.
     #[inline(always)]
-    pub(super) fn parse_block_range(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn parse_block_range<T: CopyStops>(
         &mut self,
         block: &[u8],
-        masks: &BlockMasks,
+        masks: &mut BlockMasks,
         mut processed_index: usize,
+        stop: usize,
+        block_offset: u64,
+        tracker: &mut T,
         callback: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) -> usize {
+        // Tracked, a stop inside the block cuts the block and its masks there: the pieces before
+        // it end at their own line ends, the line holding it runs on past the cut, which its
+        // state parses up to, and the pieces from the stop on are left for after the skip.
+        let block = if T::TRACKS && stop < block.len() {
+            *masks = masks.cut_at(stop);
+            &block[..stop]
+        } else {
+            block
+        };
+
         while processed_index < block.len() {
             match self.state {
                 ParserState::FastaHeader => {
@@ -83,6 +101,22 @@ impl SequenceParser {
                 }
                 ParserState::FastaLineStart { wrapped } => {
                     self.parse_fasta_line_start(block, processed_index, wrapped, callback);
+                    if T::TRACKS {
+                        let line_start = block_offset + processed_index as u64;
+                        match self.state {
+                            ParserState::FastaSequence | ParserState::FastaWrapped => {
+                                let continues = self.stops.record_has_line;
+                                self.stops.record_has_line = true;
+                                (tracker).on_sequence_line_start(
+                                    line_start,
+                                    self.writer.front_base,
+                                    continues,
+                                );
+                            }
+                            ParserState::FastaHeader => self.stops.record_has_line = false,
+                            _ => {}
+                        }
+                    }
                 }
                 ParserState::FastaComment { wrapped } => {
                     processed_index = match masks.line_end_from(processed_index) {
@@ -97,6 +131,12 @@ impl SequenceParser {
                     processed_index =
                         match self.copy_line_blocks(block, masks, processed_index, callback) {
                             Some(line_end) => {
+                                if T::TRACKS {
+                                    tracker.on_sequence_line_end(
+                                        block_offset + line_end as u64,
+                                        self.writer.front_base,
+                                    );
+                                }
                                 self.state = ParserState::FastaLineStart { wrapped: false };
                                 masks.next_line_start(line_end)
                             }
@@ -107,6 +147,12 @@ impl SequenceParser {
                     processed_index =
                         match self.parse_fasta_wrapped(block, masks, processed_index, callback) {
                             Some(line_end) => {
+                                if T::TRACKS {
+                                    tracker.on_sequence_line_end(
+                                        block_offset + line_end as u64,
+                                        self.writer.front_base,
+                                    );
+                                }
                                 self.state = ParserState::FastaLineStart { wrapped: true };
                                 masks.next_line_start(line_end)
                             }
@@ -299,6 +345,7 @@ impl SequenceParser {
     /// Empties the buffers, for an input of `format`, and starts it in `state`.
     pub(super) fn restart(&mut self, format: DnaSequencesFileType, state: ParserState) {
         self.writer.restart(format);
+        self.stops.record_has_line = false;
         self.state = state;
         self.last_block_ended_with_cr = false;
         self.ended_short = false;

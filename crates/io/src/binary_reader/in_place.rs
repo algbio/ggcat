@@ -172,6 +172,9 @@ struct InPlaceStream<'a> {
     chunk: usize,
     /// Whether a file was read from the stream already, see [`Self::declare_file`].
     declared: bool,
+    /// The window announced to the consumer: in [`OffsetBase::New`], then raised by each
+    /// [`BinaryEvent::WindowGrown`].
+    window: u64,
     /// The decoder's error, returned once the bytes decoded before it are handed out.
     error: Option<io::Error>,
 }
@@ -249,12 +252,16 @@ impl InPlaceStream<'_> {
         Ok(bytes)
     }
 
-    /// The offset base of the next file read from the stream: a new one for the first.
+    /// The offset base of the next file read from the stream: a new one for the first, with the
+    /// decoder's window, which becomes the one announced.
     fn declare_file(&mut self) -> OffsetBase {
         if std::mem::replace(&mut self.declared, true) {
             OffsetBase::Continued
         } else {
-            OffsetBase::New
+            self.window = self.decoder.window_size();
+            OffsetBase::New {
+                window: self.window,
+            }
         }
     }
 }
@@ -349,6 +356,7 @@ impl GenericBinaryReader {
             admission_lag: self.admission_lag(tracking),
             chunk: self.in_place.chunk,
             declared: false,
+            window: 0,
             error: None,
         };
         // The decoders record copybacks from the start.
@@ -395,7 +403,7 @@ impl GenericBinaryReader {
         callback(BinaryEvent::FilePath {
             name: Some(name),
             base: if tracked {
-                OffsetBase::New
+                stream.declare_file()
             } else {
                 OffsetBase::None
             },
@@ -430,6 +438,13 @@ impl GenericBinaryReader {
                 return Ok(());
             }
             let start = stream.position;
+            // A header decoded since can have declared a larger window: announced before the
+            // chunk, whose copybacks can reach that far.
+            let window = stream.decoder.window_size();
+            if tracked && window > stream.window {
+                stream.window = window;
+                callback(BinaryEvent::WindowGrown { window });
+            }
             let (pieces, queue) = stream
                 .decoder
                 .bytes_and_copybacks(start..start + len as u64);

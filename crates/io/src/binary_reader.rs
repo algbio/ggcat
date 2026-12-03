@@ -163,7 +163,10 @@ pub enum OffsetBase {
     None,
     /// The bytes come as [`BinaryEvent::ChunkWithCopybacks`], from a stream that starts with
     /// this file: its offsets and copybacks have nothing to do with those of earlier files.
-    New,
+    /// `window` is the stream decoder's window as its headers declare it so far, in bytes (the
+    /// xz dictionary, the zstd window): the farthest a copyback reaches back from its
+    /// destination. A later header declaring a larger one sends [`BinaryEvent::WindowGrown`].
+    New { window: u64 },
     /// As [`Self::New`], from the stream of the last file before it with copybacks: both are
     /// members of the same compressed archive, and the copybacks can reach into that file.
     Continued,
@@ -209,6 +212,10 @@ pub enum BinaryEvent<'a> {
         /// consumer, else they pile up.
         copybacks: &'a mut VecDeque<Copyback>,
     },
+    /// The window of the stream being read grew: a later header (an xz block, a zstd frame)
+    /// declared a larger one than [`OffsetBase::New`] or the last of these gave. Sent before the
+    /// chunk whose copybacks can reach that far back. Rare: most streams keep one window.
+    WindowGrown { window: u64 },
 }
 
 /// A zeroed heap buffer whose start is aligned to `align`, carved out of a slightly larger

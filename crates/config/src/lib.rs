@@ -124,7 +124,7 @@ tunables! {
 
     /// The shortest LZ copy of a FASTA input that the SIMD reader follows, the matches that
     /// continue one another merged, in k-mer lengths: this many times `k` bytes, newlines included.
-    /// It scales with `k`, as the copies lose `k − 1` bases at each end.
+    /// It scales with `k`, as the copies lose `k - 1` bases at each end.
     pub const COPYBACKS_MIN_LEN_PER_K: u32 = 4;
     /// The shortest LZ match the decoders hand over at all, but for those that continue the last
     /// one handed over: the shorter ones never leave their C code.

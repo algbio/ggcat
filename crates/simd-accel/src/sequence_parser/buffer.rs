@@ -66,6 +66,13 @@ pub(super) struct BufferWriter {
     /// `records` at the last [`Self::restart`]: while it has not grown, the current input has
     /// not counted a record yet.
     input_records: u64,
+    /// The base coordinate of the stream's next base, the front: the bases of the sequence
+    /// lines of its tracked inputs parsed since [`SequenceParser::start_stream`], and those
+    /// skipped. An untracked input of the stream (a FASTQ member) counts none.
+    pub(super) front_base: u64,
+    /// Whether the input being parsed is tracked, its bases counted in `front_base`: set by
+    /// [`SequenceParser::parse_data_tracked`], cleared at each [`Self::restart`].
+    pub(super) tracked_input: bool,
 }
 
 impl BufferWriter {
@@ -101,6 +108,8 @@ impl BufferWriter {
             sequence_word_bits: 0,
             records: 0,
             input_records: 0,
+            front_base: 0,
+            tracked_input: false,
         }
     }
 
@@ -112,6 +121,7 @@ impl BufferWriter {
         }
         self.start_record();
         self.input_records = self.records;
+        self.tracked_input = false;
     }
 
     /// The room a buffer needs for all the parser fills it with, so that it does not grow: bytes
@@ -192,6 +202,7 @@ impl BufferWriter {
         }
         self.buffer.bases.extend_from_slice(&two_bits.to_le_bytes());
         self.record_bases += end - from;
+        self.front_base += self.tracked_input as u64 * (end - from) as u64;
         self.split_at_non_acgt(non_acgt, from, end, first_base);
     }
 
@@ -208,6 +219,7 @@ impl BufferWriter {
     ) {
         let first_base = self.record_bases_start + self.record_bases;
         self.push_bases(two_bits, from, end);
+        self.front_base += self.tracked_input as u64 * (end - from) as u64;
         self.split_at_non_acgt(non_acgt, from, end, first_base);
     }
 
