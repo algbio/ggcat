@@ -1409,6 +1409,7 @@ dependencies = [
  "arc-swap",
  "bincode 2.0.1",
  "byteorder",
+ "crossbeam",
  "ggcat-logging",
  "ggcat_colors",
  "ggcat_config",

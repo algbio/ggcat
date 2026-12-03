@@ -240,6 +240,11 @@ tunables! {
     pub const MAX_TARGET_CHUNK_SIZE: u64 = 1024 * 1024 * 64;
 
     pub const MAX_INLINE_UNITIG_SIZE: usize = 4096;
+
+    /// How many of the bucketing's readers and compute threads run at once. 0: the compute
+    /// threads, plus the readers when superkmers are held, as their streams' commits are the
+    /// longest work.
+    pub const BUCKETING_SCHEDULER_THREADS: usize = 0;
 }
 
 /// Checks that the tunables that bound one another are in order. Each listed value must be at

@@ -1,4 +1,5 @@
 pub mod buffer_minimizers;
+pub mod compaction_queue;
 pub mod compactor;
 pub mod decode_helper;
 pub mod deduplicator;
@@ -7,6 +8,7 @@ mod reader;
 pub mod resplit_bucket;
 pub mod split_buckets;
 
+use crate::compaction_queue::CompactionQueue;
 use crate::compactor::BucketsCompactor;
 use crate::deduplicator::{
     BoundedDeduplicator, BucketOutput, BypassPolicy, DedupExtraData, DeduplicatingDispatcher,
@@ -35,7 +37,7 @@ use parallel_processor::buckets::{
     BucketsCount, ChunkingStatus, LockFreeBucket, MultiChunkBucket, MultiThreadBuckets,
 };
 use parallel_processor::execution_manager::executor::{
-    AddressProducer, AsyncExecutor, ExecutorAddressOperations, ExecutorReceiver,
+    AddressProducer, AsyncExecutor, ExecutorAddressOperations, ExecutorReceiver, RecvOr,
 };
 use parallel_processor::execution_manager::packet::PacketsPool;
 use parallel_processor::execution_manager::scheduler::Scheduler;
@@ -343,6 +345,10 @@ pub struct MinimizerBucketingExecutionContext<
     /// How the readers parse their inputs into the packets' buffers.
     pub parser_settings: ParserSettings,
 
+    /// The buckets waiting for a compaction, which the compute threads run when no packet is
+    /// waiting for them: see [`compaction_queue`].
+    pub compactions: CompactionQueue,
+
     pub forward_only: bool,
 }
 
@@ -389,6 +395,15 @@ type Deduplicators<MultipleData, Executor> = Vec<
     >,
 >;
 
+/// A bucketing thread's dispatcher to the deduplicators.
+type ExecDispatcher<'a, MultipleData, Executor> = DeduplicatingDispatcher<
+    'a,
+    MultipleData,
+    <Executor as MinimizerBucketingExecutorFactory>::FlagsCount,
+    BucketOutput<UncompactedWriter>,
+    LazyBucketOutput<UncompactedWriter>,
+>;
+
 struct WriterContext<
     MultipleData: DedupExtraData,
     Executor: MinimizerBucketingExecutorFactory + Sync + Send + 'static,
@@ -422,6 +437,7 @@ impl<
             .expect("the deduplicators were finalized while a writer was still running");
         let deduplicators = deduplicators_held.as_slice();
         let context = context.global.deref();
+        context.compactions.set_waker(ops.packets_waker());
 
         let uncompacted_buckets_lock = context.uncompacted_buckets.lock();
         let uncompacted_buckets = uncompacted_buckets_lock.as_ref().unwrap().clone();
@@ -430,12 +446,7 @@ impl<
         // multiplicity, the same shape the compacted ones do, so that a reader
         // sees one format either side of a compaction -- and so that the
         // deduplicator below can fold repeats together on the way through.
-        let mut tmp_reads_buffer = DeduplicatingDispatcher::<
-            MultipleData,
-            Executor::FlagsCount,
-            BucketOutput<UncompactedWriter>,
-            LazyBucketOutput<UncompactedWriter>,
-        >::new(
+        let mut tmp_reads_buffer = ExecDispatcher::<MultipleData, Executor>::new(
             deduplicators,
             DEFAULT_PER_CPU_BUFFER_SIZE.as_bytes() as usize,
             context.common.k,
@@ -451,13 +462,24 @@ impl<
             let thread_id = ggcat_logging::generate_stat_id!();
         );
 
-        while let Some(input_packet) = ops.receive_packet() {
+        loop {
+            // A packet if one is waiting, else a queued compaction.
+            let packet = match ops.receive_packet_or(|| context.compactions.has_jobs()) {
+                RecvOr::Item(packet) => packet,
+                RecvOr::Woken => {
+                    if let Some(bucket) = context.compactions.pop() {
+                        Self::compact_bucket(context, &uncompacted_buckets, compactor, bucket);
+                    }
+                    continue;
+                }
+                RecvOr::Closed => break,
+            };
             let mut total_bases = 0;
             let mut buckets_processor = Executor::new(&context.common);
 
             let mut sequences_count = 0;
 
-            let input_packet = input_packet.deref();
+            let input_packet = packet.deref();
 
             stats!(
                 let stat_start_time = ggcat_logging::get_stat_opt!(stats.start_time).elapsed();
@@ -490,7 +512,11 @@ impl<
                         rc,
                     } = info;
 
-                    let chunking_status = tmp_reads_buffer.add_element_extended(
+                    Self::write_superkmer(
+                        context,
+                        &uncompacted_buckets,
+                        &mut tmp_reads_buffer,
+                        compactor,
                         bucket,
                         &extra_data,
                         temp_buffer,
@@ -502,31 +528,6 @@ impl<
                             minimizer_pos,
                         ),
                     );
-
-                    // A new chunk was produced, compact it
-                    if let ChunkingStatus::NewChunk = chunking_status {
-                        if compactor.is_none() {
-                            *compactor = Some(BucketsCompactor::new(
-                                context.common.k,
-                                &context.common.second_buckets_count,
-                                context.target_chunk_size,
-                            ));
-                        }
-                        let compactor = unsafe { compactor.as_mut().unwrap_unchecked() };
-
-                        // Only some of the buckets may have stood down, and the
-                        // set does not exist at all until one does.
-                        let narrow = context.narrow_buckets.peek();
-                        compactor.compact_buckets(
-                            &uncompacted_buckets.get_stored_buckets()[bucket as usize],
-                            narrow
-                                .as_ref()
-                                .map(|n| &n.get_stored_buckets()[bucket as usize]),
-                            &context.compacted_buckets.as_ref().unwrap()[bucket as usize],
-                            bucket as usize,
-                            &context.output_path,
-                        );
-                    }
                 },
             );
 
@@ -583,8 +584,83 @@ impl<
             }
         }
 
+        // The compactions left, by every thread out of packets: each thread drains what it queued
+        // after the others finished.
+        while let Some(bucket) = context.compactions.pop() {
+            Self::compact_bucket(context, &uncompacted_buckets, compactor, bucket);
+        }
+
         tmp_reads_buffer.finalize();
         drop(uncompacted_buckets);
+    }
+
+    /// Writes a superkmer to its bucket through this thread's dispatcher, and queues the bucket
+    /// for a compaction when that made a new chunk of it.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_superkmer(
+        context: &MinimizerBucketingExecutionContext<Executor>,
+        uncompacted_buckets: &MultiThreadBuckets<UncompactedWriter>,
+        dispatcher: &mut ExecDispatcher<'_, MultipleData, Executor>,
+        compactor: &mut Option<BucketsCompactor<SingleData, MultipleData, Executor::FlagsCount>>,
+        bucket: BucketIndexType,
+        extra_data: &SingleData,
+        temp_buffer: &TempBuffer<SingleData>,
+        element: &CompressedReadsBucketData<'_>,
+    ) {
+        let chunking_status =
+            dispatcher.add_element_extended(bucket, extra_data, temp_buffer, element);
+
+        if let ChunkingStatus::NewChunk = chunking_status {
+            context.compactions.push(bucket);
+            Self::help_compact(context, uncompacted_buckets, compactor);
+        }
+    }
+
+    /// Runs queued compactions while more than the queue's limit wait: the backpressure of a
+    /// thread that queued some, which keeps the uncompacted chunks from piling up while every
+    /// thread is busy with packets.
+    fn help_compact(
+        context: &MinimizerBucketingExecutionContext<Executor>,
+        uncompacted_buckets: &MultiThreadBuckets<UncompactedWriter>,
+        compactor: &mut Option<BucketsCompactor<SingleData, MultipleData, Executor::FlagsCount>>,
+    ) {
+        while context.compactions.needs_help() {
+            let Some(bucket) = context.compactions.pop() else {
+                break;
+            };
+            Self::compact_bucket(context, uncompacted_buckets, compactor, bucket);
+        }
+    }
+
+    /// Compacts bucket `bucket`, queued.
+    #[inline(never)]
+    fn compact_bucket(
+        context: &MinimizerBucketingExecutionContext<Executor>,
+        uncompacted_buckets: &MultiThreadBuckets<UncompactedWriter>,
+        compactor: &mut Option<BucketsCompactor<SingleData, MultipleData, Executor::FlagsCount>>,
+        bucket: BucketIndexType,
+    ) {
+        let compactor = compactor.get_or_insert_with(|| {
+            BucketsCompactor::new(
+                context.common.k,
+                &context.common.second_buckets_count,
+                context.target_chunk_size,
+            )
+        });
+
+        // Only some of the buckets may have stood down, and the
+        // set does not exist at all until one does.
+        let narrow = context.narrow_buckets.peek();
+        compactor.compact_buckets(
+            &uncompacted_buckets.get_stored_buckets()[bucket as usize],
+            narrow
+                .as_ref()
+                .map(|n| &n.get_stored_buckets()[bucket as usize]),
+            &context.compacted_buckets.as_ref().unwrap()[bucket as usize],
+            bucket as usize,
+            &context.output_path,
+        );
     }
 
     /// The rendezvous that finalizes the buckets, kept out of [`Self::execute`]
@@ -872,12 +948,22 @@ impl GenericMinimizerBucketing {
                 copybacks_min_len: *config::COPYBACKS_MIN_LEN_PER_K * k as u32,
                 copy_margin: lz_mode.copy_margin(k, m),
             },
+            compactions: CompactionQueue::new(
+                buckets_count.total_buckets_count,
+                2 * compute_threads_count,
+            ),
             read_threads_count,
             forward_only,
         });
 
         {
-            let scheduler = Scheduler::new(threads_count);
+            // How many of the readers and compute threads run at once, unless
+            // `BUCKETING_SCHEDULER_THREADS` says. A thread takes a slot back after each wait.
+            let scheduler_threads = match *config::BUCKETING_SCHEDULER_THREADS {
+                0 => threads_count,
+                threads => threads,
+            };
+            let scheduler = Scheduler::new(scheduler_threads);
 
             let mut disk_thread_pool = ExecThreadPool::<
                 MinimizerBucketingFilesReader<Executor, SequenceType>,
