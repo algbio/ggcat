@@ -71,20 +71,33 @@ fn comparable_if(dup: bool, run: Run) -> Run {
 }
 
 /// The parts of the sequences of `buffer`, by sequence and offset, their bases: each
-/// sequence cut in the lanes of `k`-mers the queue splits the buffer into.
+/// sequence cut in the lanes of `k`-mers the queue splits the buffer into, evenly, or from the
+/// lanes' starts the buffer places.
 fn parts(buffer: &SequenceBuffer, k: usize) -> BTreeMap<(usize, usize), usize> {
     let descriptions = buffer.descriptions();
     let start = descriptions[0].bases_start;
     let end = descriptions
         .last()
         .map_or(0, |last| last.bases_start + last.bases_len);
-    let lanes = PackedLanes::<SIMD_LANES>::new(buffer.bases(), start, end - start, k - 1);
+    let bounds: Vec<(usize, usize)> = match buffer.lane_starts_in_buffer() {
+        [] => {
+            let lanes = PackedLanes::<SIMD_LANES>::new(buffer.bases(), start, end - start, k - 1);
+            (lanes.offsets().iter())
+                .map(|&offset| (offset, offset + lanes.lane_bases()))
+                .collect()
+        }
+        starts => (0..starts.len())
+            .map(|lane| match starts.get(lane + 1) {
+                Some(&next) => (starts[lane], (next + k - 1).min(end)),
+                None => (starts[lane], end),
+            })
+            .collect(),
+    };
     let mut parts = BTreeMap::new();
     for (index, sequence) in descriptions.iter().enumerate() {
-        for offset in lanes.offsets() {
-            let part_start = sequence.bases_start.max(offset);
-            let part_end =
-                (sequence.bases_start + sequence.bases_len).min(offset + lanes.lane_bases());
+        for &(lane_start, lane_end) in &bounds {
+            let part_start = sequence.bases_start.max(lane_start);
+            let part_end = (sequence.bases_start + sequence.bases_len).min(lane_end);
             if part_end >= part_start + k {
                 parts.insert(
                     (index, part_start - sequence.bases_start),
@@ -216,6 +229,51 @@ fn each_part_has_the_runs_of_a_queue_on_it_alone() {
                 let expected = reference_runs::<false>(&buffer, k, m, window);
                 let found = buffer_runs::<false>(&buffer, k, m, window, HashKernel::detect());
                 assert_eq!(found, expected, "no duplicates, seed {seed}, k {k}, m {m}");
+            }
+        }
+    }
+}
+
+/// Lanes placed by the buffer (see `SequenceBuffer::lane_starts_in_buffer`), unevenly: at the even
+/// split, near it at any phase, at the first base of the sequence holding it, or empty. Each part
+/// still has the runs of a queue on it alone.
+#[test]
+fn placed_lanes_give_each_part_the_runs_of_a_queue_on_it_alone() {
+    for (seed, records, longest) in [(11, 60, 3000), (12, 400, 300), (13, 1, 30_000)] {
+        for (k, m, window) in SHAPES {
+            for mut buffer in buffers(seed, records, longest, false, k) {
+                let descriptions = buffer.descriptions();
+                let first = descriptions[0].bases_start;
+                let last = descriptions.last().unwrap();
+                let end = last.bases_start + last.bases_len;
+                let mut state = seed * 977 + k as u64;
+                let mut starts = vec![first];
+                for lane in 1..SIMD_LANES {
+                    let ideal = first + lane * (end - first) / SIMD_LANES;
+                    let previous = *starts.last().unwrap();
+                    let start = match next(&mut state) % 4 {
+                        0 => ideal,
+                        1 => (ideal + (next(&mut state) % 200) as usize).saturating_sub(100),
+                        2 => {
+                            let index = descriptions.partition_point(|sequence| {
+                                sequence.bases_start + sequence.bases_len <= ideal
+                            });
+                            descriptions.get(index).map_or(end, |sequence| sequence.bases_start)
+                        }
+                        _ => previous,
+                    };
+                    starts.push(start.clamp(previous, end));
+                }
+                buffer.test_set_lane_starts_in_buffer(&starts);
+                let at = format!("seed {seed}, k {k}, m {m}, window {window}, lanes {starts:?}");
+                let expected = reference_runs::<true>(&buffer, k, m, window);
+                for kernel in HashKernel::supported() {
+                    let found = buffer_runs::<true>(&buffer, k, m, window, kernel);
+                    assert_eq!(found, expected, "{kernel:?}, {at}");
+                }
+                let expected = reference_runs::<false>(&buffer, k, m, window);
+                let found = buffer_runs::<false>(&buffer, k, m, window, HashKernel::detect());
+                assert_eq!(found, expected, "no duplicates, {at}");
             }
         }
     }

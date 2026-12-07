@@ -7,9 +7,11 @@ use crate::sequence_buffer::CopyDestination;
 use crate::sequence_parser::{CopyStops, Skip, StopLine};
 use line_markings::LineMarkings;
 use lz_copyback::Copyback;
+use sources::SourceEventRecorder;
 use std::collections::VecDeque;
 
 mod line_markings;
+pub(crate) mod sources;
 
 /// A skip prepared at a copy's destination, see [`CopybackTracker::prepare_skip`]: the bytes
 /// `[start, end)` of the stream, which repeat those `offset` bytes before; and its margins, the
@@ -40,8 +42,12 @@ pub struct CopybackTracker {
     /// edges: see [`crate::sequence_parser::LzMode::copy_margin`].
     margin: u64,
     /// Whether the stream's copies are counted: then a skip's front margin is left out only at a
-    /// record start the source shares, see [`Self::skip_start`].
+    /// record start the source shares, see [`Self::skip_start`]; and the copies' sources are
+    /// recorded, for the packets' source ranges.
     counting: bool,
+    /// Counting, where the sources of the copies taken out start and end, see
+    /// [`SourceEventRecorder`].
+    source_recorder: SourceEventRecorder,
 }
 
 impl CopybackTracker {
@@ -54,6 +60,7 @@ impl CopybackTracker {
             file_end: u64::MAX,
             margin: 0,
             counting: false,
+            source_recorder: SourceEventRecorder::new(),
         }
     }
 
@@ -68,6 +75,7 @@ impl CopybackTracker {
         self.file_end = u64::MAX;
         self.margin = margin as u64;
         self.counting = counting;
+        self.source_recorder.clear();
     }
 
     /// The stream's LZ window is at least `window` bytes, as its decoder declared it: at the
@@ -89,6 +97,8 @@ impl CopybackTracker {
     /// window past the chunk and a copy is at most a window long.
     ///
     /// The copies stay until the parser passes their destination, see [`Self::prepare_skip`].
+    /// Counting, their sources are recorded as they are taken out, the last one's start at once
+    /// (see [`SourceEventRecorder`]).
     pub fn process_copybacks(
         &mut self,
         queue: &mut VecDeque<Copyback>,
@@ -96,6 +106,9 @@ impl CopybackTracker {
         chunk_len: usize,
     ) {
         let chunk_end = chunk_offset + chunk_len as u64;
+        if self.counting {
+            self.source_recorder.handle_crossing_copy(queue.front());
+        }
         while let Some(front) = queue.front()
             && (queue.len() > 1 || front.destination < chunk_end)
         {
@@ -106,8 +119,21 @@ impl CopybackTracker {
                     .is_none_or(|last| last.destination + last.len as u64 <= copy.destination),
                 "{copy:?}: copies out of destination order"
             );
+            if self.counting {
+                self.source_recorder.push_copy(&copy);
+            }
             self.copies.push_back(copy);
         }
+        if self.counting {
+            self.source_recorder
+                .set_crossing_copy_start(queue.front(), chunk_end);
+        }
+    }
+
+    /// Counting, the sources recorded since the last call's were taken, for the parser's writer
+    /// to take (see [`sources::SourceRangeBuilder::push_source_events`]).
+    pub(crate) fn source_events_mut(&mut self) -> &mut Vec<sources::SourceEvent> {
+        &mut self.source_recorder.events
     }
 
     /// A file of the stream starts, ending at stream offset `end_offset` if it is a member of an

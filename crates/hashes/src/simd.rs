@@ -103,6 +103,51 @@ impl<'a, const LANES: usize> PackedLanes<'a, LANES> {
         }
     }
 
+    /// The bases of `bases` in lanes from `starts`, never decreasing: lane `l` from
+    /// `lane_starts[l]` to `overlap` bases past the next one's start, the last to `bases_end`. Each
+    /// lane starts up to 3 bases early, in lane 0's place in its byte, and all have the length of
+    /// the longest: the bases outside a lane are hashed for nothing, to be left out.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`], or if `lane_starts` decrease or go past `bases_end`.
+    pub fn with_lane_starts(
+        bases: &'a [u8],
+        lane_starts: [usize; LANES],
+        bases_end: usize,
+        overlap: usize,
+    ) -> Self {
+        assert!(LANES > 0, "at least one lane");
+        assert!(
+            bases_end.div_ceil(4) <= bases.len(),
+            "bases up to {bases_end} do not fit in {} bytes",
+            bases.len()
+        );
+        assert!(bases.len() < 1 << 30, "{} bytes are too many", bases.len());
+        assert!(
+            lane_starts.is_sorted() && lane_starts[LANES - 1] <= bases_end,
+            "lane starts {lane_starts:?} decreasing or past {bases_end}"
+        );
+        let (mut offsets, mut first_bytes) = ([0; LANES], [0; LANES]);
+        let mut lane_bases = 0;
+        for lane in 0..LANES {
+            let offset = lane_starts[lane] - (lane_starts[lane] - lane_starts[0]) % 4;
+            let lane_end = match lane + 1 < LANES {
+                true => (lane_starts[lane + 1] + overlap).min(bases_end),
+                false => bases_end,
+            };
+            offsets[lane] = offset as u32;
+            first_bytes[lane] = offsets[lane] / 4;
+            lane_bases = lane_bases.max(lane_end.saturating_sub(offset));
+        }
+        Self {
+            bases,
+            offsets,
+            first_bytes,
+            lane_bases,
+        }
+    }
+
     /// Where each lane starts, in bases from the start of the buffer.
     pub fn offsets(&self) -> [usize; LANES] {
         self.offsets.map(|offset| offset as usize)

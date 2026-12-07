@@ -12,6 +12,10 @@ utils = { package = "ggcat_utils", path = "../utils" }
 # The decoders' copybacks, which the tracker takes out of their queue
 lz-copyback = "3.0.1"
 
+[features]
+# The setters other crates' tests use to build packets by hand
+test-utils = []
+
 [dev-dependencies]
 criterion = "0.5.1"
 rayon = "1.12.0"

@@ -24,7 +24,9 @@ use minimizer_bucketing::{
     GenericMinimizerBucketing, MinimizerBucketingCommonData, MinimizerBucketingExecutor,
     MinimizerBucketingExecutorFactory, MinimizerInputSequence, process_buffer_by_sequences,
 };
-use minimizer_bucketing::{MinimzerBucketingFilesReaderInputPacket, PushSequenceInfo};
+use minimizer_bucketing::{
+    MinimzerBucketingFilesReaderInputPacket, NO_STREAM_BASE, PushSequenceInfo,
+};
 use parallel_processor::buckets::{BucketsCount, MultiChunkBucket};
 use parallel_processor::phase_times_monitor::PHASES_TIMES_MONITOR;
 use std::marker::PhantomData;
@@ -109,6 +111,8 @@ impl SuperkmerFormat {
     /// split callback numbers them on that part, with its minimizer `min_hash`, its m-mer counted
     /// from the part's start, and whether it includes the first and the last k-mer it holds, and
     /// whether each of those ends is a cut at a duplicated minimizer's copy change (`cuts`).
+    /// `sequence_start_base` is the stream coordinate of the sequence's first base, or
+    /// [`NO_STREAM_BASE`].
     #[inline(always)]
     fn push<
         S: MinimizerInputSequence,
@@ -125,6 +129,8 @@ impl SuperkmerFormat {
         (include_first, include_last): (bool, bool),
         cuts: (bool, bool),
         (used_bits, first_bits, second_bits): (usize, usize, usize),
+        sequence_start_base: u64,
+        lane: u8,
         push_sequence: &mut F,
     ) {
         // HS2
@@ -160,6 +166,12 @@ impl SuperkmerFormat {
             minimizer_pos,
             flags: ((include_first as u8) << (rc as u8)) | ((include_last as u8) << (!rc as u8)),
             rc,
+            start_base: if sequence_start_base == NO_STREAM_BASE {
+                NO_STREAM_BASE
+            } else {
+                sequence_start_base + (offset + last_index - 1) as u64
+            },
+            lane,
             cuts: cuts.0 as u8 | (cuts.1 as u8) << 1,
         });
     }
@@ -350,6 +362,8 @@ impl<CD: MinimizerBucketingSeqColorData>
                         (include_first, include_last),
                         (false, false),
                         (used_bits, first_bits, second_bits),
+                        NO_STREAM_BASE,
+                        0,
                         &mut push_sequence,
                     );
                     last_index = index;
@@ -391,6 +405,8 @@ impl<CD: MinimizerBucketingSeqColorData>
         };
         let format = self.superkmer_format();
         let (descriptions, record_indices) = (buffer.descriptions(), buffer.record_indices());
+        // Only the packets of a stream with LZ copies have their sequences' coordinates.
+        let stream_bases = buffer.stream_bases();
         let mut lane_infos: [AssemblerPreprocessInfo<CD>; SIMD_LANES] = Default::default();
         let mut lane_sequences = [usize::MAX; SIMD_LANES];
         // Counting LZ copies, the superkmers of a packet of a stream with copies, which the LZ
@@ -449,6 +465,11 @@ impl<CD: MinimizerBucketingSeqColorData>
                 (run.start == 0 || run.cut_before, is_last || run.cut_after),
                 (run.cut_before, run.cut_after),
                 (used_bits, first_bits, second_bits),
+                stream_bases
+                    .get(run.sequence)
+                    .copied()
+                    .unwrap_or(NO_STREAM_BASE),
+                run.lane as u8,
                 &mut push_sequence,
             );
         };

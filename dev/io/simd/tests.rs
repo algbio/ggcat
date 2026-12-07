@@ -15,6 +15,7 @@ fn settings(lz_mode: LzMode) -> ParserSettings {
         lz_mode,
         copybacks_min_len: 16,
         copy_margin: lz_mode.copy_margin(31, 15),
+        packet_lane_count: 0,
     }
 }
 
@@ -236,8 +237,15 @@ struct Packet {
     lz: Option<LzPacketInfo>,
     /// Each sequence: its stream base, if any, and its bases' codes.
     sequences: Vec<(Option<u64>, Vec<u8>)>,
+    /// Each sequence: its first base in the buffer, and its length.
+    bounds: Vec<(usize, usize)>,
     destinations: Vec<CopyDestination>,
+    lane_starts: Vec<usize>,
+    sources: Vec<std::ops::Range<u64>>,
 }
+
+/// The lanes of the SIMD finder, as the split settings place them on counted packets.
+const LANES: usize = 8;
 
 /// The settings of the pipeline with k-mers of 31 bases: sequences split with a copyback of
 /// 30 bases, those shorter than 31 left out, and small buffers, for many hand-overs.
@@ -246,6 +254,7 @@ fn split_settings(lz_mode: LzMode) -> ParserSettings {
         copyback_size: Some(30),
         min_seqlen: 31,
         bases_capacity: 4096,
+        packet_lane_count: LANES,
         ..settings(lz_mode)
     }
 }
@@ -274,7 +283,12 @@ fn packets(
                         (stream_bases.get(index).copied(), codes)
                     })
                     .collect(),
+                bounds: (buffer.descriptions().iter())
+                    .map(|description| (description.bases_start, description.bases_len))
+                    .collect(),
                 destinations: buffer.copy_destinations().to_vec(),
+                lane_starts: buffer.lane_starts_in_buffer().to_vec(),
+                sources: buffer.source_base_ranges().to_vec(),
             });
             buffer
         },
@@ -292,12 +306,109 @@ fn base_string(fasta: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// Checks the lanes a counted packet places (see `SequenceBuffer::lane_starts_in_buffer`): one per
+/// lane, the first at its first sequence, never decreasing, each one at the even split or moved off
+/// the margins: never inside the first `2 margin` bases of a sequence starting at a skip with a
+/// margin after it, nor inside the last `2 margin` of one ending at a skip with a margin before it.
+/// Returns how many were moved off a margin.
+fn check_lanes(packet: &Packet, margin: usize, at: &str) -> usize {
+    let (bounds, starts) = (&packet.bounds, &packet.lane_starts);
+    let (Some(&(first, _)), Some(&(last, last_len))) = (bounds.first(), bounds.last()) else {
+        assert!(starts.is_empty(), "{at}: lanes with no sequence");
+        return 0;
+    };
+    let end = last + last_len;
+    assert_eq!(starts.len(), LANES, "{at}: lane starts {starts:?}");
+    assert_eq!(starts[0], first, "{at}: lane starts {starts:?}");
+    assert!(starts.is_sorted(), "{at}: lane starts {starts:?}");
+    let (stride, guard) = ((end - first).div_ceil(LANES), 2 * margin);
+    // The copy whose margin's guard holds base `base`, strictly inside a sequence.
+    let in_guard = |base: usize| -> Option<&CopyDestination> {
+        let index = (bounds.iter()).position(|&(from, len)| from < base && base < from + len)?;
+        let (from, len) = bounds[index];
+        let stream_first = packet.sequences[index].0.unwrap();
+        let offset = base - from;
+        (packet.destinations.iter()).find(|copy| {
+            (copy.margin_before > 0
+                && copy.start_base == stream_first + len as u64
+                && len - offset <= guard)
+                || (copy.margin_after > 0
+                    && copy.start_base + copy.bases as u64 == stream_first
+                    && offset < guard)
+        })
+    };
+    let mut moved = 0;
+    for (lane, &start) in starts.iter().enumerate().skip(1) {
+        let ideal = (first + lane * stride).min(end);
+        // Across a margin's guard at most.
+        assert!(
+            start.abs_diff(ideal) <= guard || start == starts[lane - 1],
+            "{at}: lane {lane} at {start}, from {ideal}"
+        );
+        if let Some(copy) = in_guard(start) {
+            panic!("{at}: lane {lane} at {start}, by the margin of {copy:?}");
+        }
+        moved += in_guard(ideal).is_some() as usize;
+    }
+    moved
+}
+
+/// Checks the source ranges of a stream's packets (see `SequenceBuffer::source_base_ranges`): each
+/// packet's in order, not overlapping, never touching; and the full source of each skipped copy,
+/// as far as it overlaps the bases of a packet's sequences, inside one range of that packet (the
+/// superkmers a copy counts through lie there). Returns the bases the ranges cover over the
+/// packets' sequences and those of the stream.
+fn check_sources(packets: &[&Packet], at: &str) -> (u64, u64) {
+    let mut covered = 0;
+    let mut sequence_bases = 0;
+    for (index, packet) in packets.iter().enumerate() {
+        let at = format!("{at}, packet {index}");
+        for pair in packet.sources.windows(2) {
+            assert!(pair[0].end < pair[1].start, "{at}: source ranges {pair:?}");
+        }
+        assert!(
+            packet.sources.iter().all(|range| range.start < range.end),
+            "{at}: an empty source range"
+        );
+        for (start, codes) in &packet.sequences {
+            let (start, end) = (start.unwrap(), start.unwrap() + codes.len() as u64);
+            sequence_bases += end - start;
+            covered += (packet.sources.iter())
+                .map(|range| range.end.min(end).saturating_sub(range.start.max(start)))
+                .sum::<u64>();
+        }
+    }
+    for packet in packets {
+        for copy in &packet.destinations {
+            let source = copy.source_start_base - copy.margin_before as u64
+                ..copy.source_start_base + (copy.bases + copy.margin_after) as u64;
+            for (index, holder) in packets.iter().enumerate() {
+                for (start, codes) in &holder.sequences {
+                    let (start, end) = (start.unwrap(), start.unwrap() + codes.len() as u64);
+                    let (from, to) = (source.start.max(start), source.end.min(end));
+                    if from >= to {
+                        continue;
+                    }
+                    assert!(
+                        (holder.sources.iter()).any(|range| range.start <= from && to <= range.end),
+                        "{at}: the source {source:?} of {copy:?}, over [{from}, {to}) in packet \
+                         {index}, not inside one of its source ranges {:?}",
+                        holder.sources
+                    );
+                }
+            }
+        }
+    }
+    (covered, sequence_bases)
+}
+
 /// Checks the packets of one stream, whose base string is `text`: they are numbered in order,
 /// tile its bases and end with one marker; each sequence holds the stream's bases at its
 /// coordinate; each skipped copy's record lies in its packet's range, margins included, its
-/// margins `margin` or none, and its full copy repeats its full source. Returns the records seen.
-fn check_stream(packets: &[&Packet], text: &[u8], margin: usize, at: &str) -> u64 {
-    let mut destinations = 0;
+/// margins `margin` or none, and its full copy repeats its full source; its lanes are placed off
+/// the margins ([`check_lanes`]). Returns the records seen and the lanes moved.
+fn check_stream(packets: &[&Packet], text: &[u8], margin: usize, at: &str) -> (u64, usize) {
+    let (mut destinations, mut moved) = (0, 0);
     let mut range_end = 0;
     for (index, packet) in packets.iter().enumerate() {
         let lz = packet.lz.as_ref().unwrap();
@@ -347,15 +458,17 @@ fn check_stream(packets: &[&Packet], text: &[u8], margin: usize, at: &str) -> u6
             );
             destinations += 1;
         }
+        moved += check_lanes(packet, margin, &at);
     }
     assert_eq!(range_end, text.len() as u64, "{at}: the tiling's end");
-    destinations
+    (destinations, moved)
 }
 
 /// The packets of FASTA streams with counted copies, read with the pipeline's split settings:
 /// each stream's packets are checked by [`check_stream`]; a FASTQ member between two FASTA
 /// members of one stream gets no packet info, and the FASTA member after it is stamped again;
-/// two compressed members of a tar are two streams. Skipping only, no packet is stamped. The
+/// two compressed members of a tar are two streams, and each packet places its lanes off the
+/// copies' margins. Skipping only, no packet is stamped. The
 /// 31-mers are those of a read with LZ off, whose buffers carry no packet info and no records.
 #[test]
 fn counted_streams_come_in_packets_with_exact_copy_records() {
@@ -394,7 +507,8 @@ fn counted_streams_come_in_packets_with_exact_copy_records() {
             vec![base_string(&c), base_string(&e)],
         ),
     ];
-    let mut destinations = 0;
+    let (mut destinations, mut lanes_moved) = (0, 0);
+    let (mut sources_covered, mut sources_bases) = (0, 0);
     for (name, encoded, texts) in inputs {
         let path = directory.join(name);
         std::fs::write(&path, encoded).unwrap();
@@ -404,6 +518,7 @@ fn counted_streams_come_in_packets_with_exact_copy_records() {
             &split_settings(LzMode::Off),
         );
         for packet in &plain {
+            assert!(packet.sources.is_empty(), "{name}: source ranges with LZ off");
             assert!(packet.lz.is_none(), "{name}: packet info with LZ off");
             assert!(packet.sequences.iter().all(|(start, _)| start.is_none()));
             assert!(packet.destinations.is_empty());
@@ -432,7 +547,11 @@ fn counted_streams_come_in_packets_with_exact_copy_records() {
                         .filter(|packet| packet.lz.as_ref().is_some_and(|lz| lz.stream == *stream))
                         .collect();
                     let margin = split_settings(lz_mode).copy_margin as usize;
-                    destinations += check_stream(&stream_packets, text, margin, &at);
+                    let (records, moved) = check_stream(&stream_packets, text, margin, &at);
+                    (destinations, lanes_moved) = (destinations + records, lanes_moved + moved);
+                    let (covered, bases) = check_sources(&stream_packets, &at);
+                    (sources_covered, sources_bases) =
+                        (sources_covered + covered, sources_bases + bases);
                 }
             }
             let kmers = |packets: &[Packet]| -> HashSet<Vec<u8>> {
@@ -448,5 +567,11 @@ fn counted_streams_come_in_packets_with_exact_copy_records() {
         }
     }
     assert!(destinations > 1000, "{destinations} copies skipped");
+    assert!(lanes_moved > 20, "{lanes_moved} lanes moved off the margins");
+    // Neither nothing nor everything: the copies' sources cover part of the sequences.
+    assert!(
+        sources_covered > 0 && sources_covered < sources_bases,
+        "source ranges over {sources_covered} of {sources_bases} bases"
+    );
     std::fs::remove_dir_all(directory).unwrap();
 }

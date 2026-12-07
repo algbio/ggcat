@@ -1793,6 +1793,7 @@ fn check_input(
         lz_mode: LzMode::Off,
         copybacks_min_len: 0,
         copy_margin: 0,
+        packet_lane_count: 0,
     }
     .parser(kernel);
     if random.chance(250) {

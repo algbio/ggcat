@@ -112,6 +112,7 @@ impl SequenceParser {
                                     self.writer.front_base,
                                     continues,
                                 );
+                                self.writer.on_sequence_line_start(line_start);
                             }
                             ParserState::FastaHeader => self.stops.record_has_line = false,
                             _ => {}
@@ -133,10 +134,9 @@ impl SequenceParser {
                         {
                             Some(line_end) => {
                                 if T::TRACKS {
-                                    tracker.on_sequence_line_end(
-                                        block_offset + line_end as u64,
-                                        self.writer.front_base,
-                                    );
+                                    let newline = block_offset + line_end as u64;
+                                    tracker.on_sequence_line_end(newline, self.writer.front_base);
+                                    self.writer.on_sequence_line_end(newline);
                                 }
                                 self.state = ParserState::FastaLineStart { wrapped: false };
                                 masks.next_line_start(line_end)
@@ -153,10 +153,9 @@ impl SequenceParser {
                     ) {
                         Some(line_end) => {
                             if T::TRACKS {
-                                tracker.on_sequence_line_end(
-                                    block_offset + line_end as u64,
-                                    self.writer.front_base,
-                                );
+                                let newline = block_offset + line_end as u64;
+                                tracker.on_sequence_line_end(newline, self.writer.front_base);
+                                self.writer.on_sequence_line_end(newline);
                             }
                             self.state = ParserState::FastaLineStart { wrapped: true };
                             masks.next_line_start(line_end)

@@ -2,6 +2,7 @@
 name = "ggcat_minimizer_bucketing"
 version = "2.2.0"
 edition = "2024"
+
 [dependencies]
 
 # Config
@@ -32,3 +33,7 @@ bincode = "2.0.1"
 typenum = "1.20.1"
 arc-swap = "1.9.3"
 crossbeam = "0.8.5"
+
+[dev-dependencies]
+# The packet setters the bucketing tests use
+simd_accel = { package = "ggcat_simd_accel", path = "../simd-accel", features = ["test-utils"] }

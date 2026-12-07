@@ -16,7 +16,7 @@ use minimizer_bucketing::buffer_minimizers::BufferMinimizers;
 use minimizer_bucketing::{
     GenericMinimizerBucketing, MinimizerBucketingCommonData, MinimizerBucketingExecutor,
     MinimizerBucketingExecutorFactory, MinimizerInputSequence,
-    MinimzerBucketingFilesReaderInputPacket, PushSequenceInfo,
+    MinimzerBucketingFilesReaderInputPacket, NO_STREAM_BASE, PushSequenceInfo,
 };
 use parallel_processor::buckets::{BucketsCount, MultiChunkBucket};
 use parallel_processor::phase_times_monitor::PHASES_TIMES_MONITOR;
@@ -116,6 +116,8 @@ fn push_superkmer<
         minimizer_pos: 0,
         flags: 0,
         rc: false,
+        start_base: NO_STREAM_BASE,
+        lane: 0,
         cuts: 0,
     });
 }

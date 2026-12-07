@@ -333,6 +333,8 @@ impl<F: KmersTransformExecutorFactory> KmersTransformResplitter<F> {
                             minimizer_pos,
                             flags,
                             rc,
+                            start_base: _,
+                            lane: _,
                             cuts: _,
                         } = info;
 

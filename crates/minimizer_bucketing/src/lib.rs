@@ -117,6 +117,9 @@ impl MinimizerInputSequence for &[u8] {
     }
 }
 
+/// [`PushSequenceInfo::start_base`] of a superkmer with no stream position.
+pub const NO_STREAM_BASE: u64 = u64::MAX;
+
 pub struct PushSequenceInfo<'a, S, F: MinimizerBucketingExecutorFactory> {
     pub bucket: BucketIndexType,
     pub second_bucket: BucketIndexType,
@@ -126,6 +129,13 @@ pub struct PushSequenceInfo<'a, S, F: MinimizerBucketingExecutorFactory> {
     pub minimizer_pos: u16,
     pub flags: u8,
     pub rc: bool,
+    /// The superkmer's first base in its stream's base coordinates, for a packet of a stream
+    /// with LZ copies cut by the SIMD finder ([`SequenceBuffer::stream_bases`]); else
+    /// [`NO_STREAM_BASE`].
+    pub start_base: u64,
+    /// The lane of the SIMD finder that found it (see [`buffer_minimizers::SequenceRun::lane`]),
+    /// 0 if cut otherwise.
+    pub lane: u8,
     /// In stream order, whether its first end (bit 0) and its last (bit 1) are cuts at a
     /// duplicated minimizer's copy change ([`buffer_minimizers::SequenceRun::cut_before`]): ends
     /// whose include flag is set, as at a part's edge, but which the bases alone decide.
@@ -524,6 +534,8 @@ impl<
                             temp_buffer,
                             rc,
                             cuts: _,
+                            start_base: _,
+                            lane: _,
                         } = info;
 
                         Self::write_superkmer(
@@ -965,6 +977,8 @@ impl GenericMinimizerBucketing {
                 lz_mode,
                 copybacks_min_len: *config::COPYBACKS_MIN_LEN_PER_K * k as u32,
                 copy_margin: lz_mode.copy_margin(k, m),
+                // Only the packets of counted streams place them.
+                packet_lane_count: hashes::simd::SIMD_LANES,
             },
             compactions: CompactionQueue::new(
                 buckets_count.total_buckets_count,

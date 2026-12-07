@@ -85,6 +85,11 @@ pub struct SequenceBuffer {
     pub(crate) stream_bases: Vec<u64>,
     /// On a packet, the copies skipped inside the buffer's base range, in stream order.
     pub(crate) copy_destinations: Vec<CopyDestination>,
+    /// On a packet, the bases covered by a copy's source: see [`Self::source_base_ranges`].
+    pub(crate) source_base_ranges: Vec<Range<u64>>,
+    /// On a packet, where each of the finder's lanes starts, if placed: see
+    /// [`Self::lane_starts_in_buffer`].
+    pub(crate) lane_starts_in_buffer: Vec<usize>,
 }
 
 impl SequenceBuffer {
@@ -100,6 +105,8 @@ impl SequenceBuffer {
             lz: None,
             stream_bases: Vec::new(),
             copy_destinations: Vec::new(),
+            source_base_ranges: Vec::new(),
+            lane_starts_in_buffer: Vec::new(),
         }
     }
 
@@ -163,6 +170,121 @@ impl SequenceBuffer {
         &self.copy_destinations
     }
 
+    /// On a packet, the bases covered by at least one copy's source, in base coordinates: every
+    /// copy the stream's decoder found, skipped or not, whose source overlaps the bases of the
+    /// packet's sequences. In stream order, not overlapping; a range never ends where the next
+    /// starts. A skipped copy counts only through the superkmers between its edges at the source,
+    /// which lie inside its source: a superkmer not inside one of these ranges is counted
+    /// through by no copy. Else empty.
+    pub fn source_base_ranges(&self) -> &[Range<u64>] {
+        &self.source_base_ranges
+    }
+
+    /// Sets the source ranges by hand (see [`Self::source_base_ranges`]): for tests.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn test_set_source_base_ranges(&mut self, ranges: &[Range<u64>]) {
+        self.source_base_ranges.clear();
+        self.source_base_ranges.extend_from_slice(ranges);
+    }
+
+    /// On a packet from a parser that places lanes (see
+    /// [`crate::sequence_parser::SequenceParser::with_packet_lane_count`]), where each lane of the
+    /// SIMD minimizer finder starts, in bases of [`Self::bases`], never decreasing: each lane holds
+    /// the bases from its start to `k - 1` bases past the next one's. Else empty: the finder splits
+    /// the bases evenly.
+    ///
+    /// No lane's edge falls where it would change a superkmer that a skipped copy's margins look at
+    /// (see [`Self::compute_lane_starts`]): the margins of a copy, like its full copy, are never
+    /// split, here between lanes, as no full copy is between packets.
+    pub fn lane_starts_in_buffer(&self) -> &[usize] {
+        &self.lane_starts_in_buffer
+    }
+
+    /// Places the lanes at `starts` by hand, never decreasing, from the first sequence's first
+    /// base (see [`Self::lane_starts_in_buffer`]): for the finder's tests.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn test_set_lane_starts_in_buffer(&mut self, starts: &[usize]) {
+        self.lane_starts_in_buffer.clear();
+        self.lane_starts_in_buffer.extend_from_slice(starts);
+    }
+
+    /// Places the starts of `lanes` lanes (see [`Self::lane_starts_in_buffer`]): the even split of
+    /// its bases, each cut moved off the copies' margins, `margin` bases each.
+    ///
+    /// A lane's edge at base `p`, the lane before it ending at `p + k - 1`, changes only the
+    /// superkmers starting from `p - margin` to `p`: the run of windows of one minimizer holding
+    /// the window at `p` spans at most `k - m` of them, and a superkmer `2k - m = margin` bases. At
+    /// or before a sequence's first base, or at or after its last, it changes none: it cuts the
+    /// sequence in no part, as a piece shorter than a k-mer gives none. A start margin, the last
+    /// `copy_margin` bases of a sequence, looks at the superkmers starting in its bases and in the
+    /// `copy_margin` before them (the one kept before its edge); an end margin, the first
+    /// `copy_margin` bases of a sequence, at those starting in its bases. So no cut is placed in
+    /// the last `2 * copy_margin` bases of a sequence ending at a skip with a margin before it, nor
+    /// in the first `2 * copy_margin` of one starting at a skip with a margin after it: such a cut
+    /// goes to that edge of the sequence, where the parser cut it anyway. A cut between two
+    /// sequences stays. A lane's start thus moves at most `2 * copy_margin` bases.
+    pub(crate) fn compute_lane_starts(&mut self, lane_count: usize, copy_margin: u64) {
+        self.lane_starts_in_buffer.clear();
+        let (Some(first), Some(last)) = (self.sequences.first(), self.sequences.last()) else {
+            return;
+        };
+        let (start, end) = (first.bases_start, last.bases_start + last.bases_len);
+        let stride = (end - start).div_ceil(lane_count);
+        self.lane_starts_in_buffer.push(start);
+        for lane in 1..lane_count {
+            let cut =
+                self.compute_lane_start_skip_margins(start + lane * stride, end, 2 * copy_margin);
+            let previous = *self.lane_starts_in_buffer.last().unwrap();
+            self.lane_starts_in_buffer.push(cut.max(previous));
+        }
+    }
+
+    /// Where a lane's edge goes instead of base `cut`, of the bases ending at `buffer_end`: see
+    /// [`Self::compute_lane_starts`], with `guard_len` bases kept clear on the side of each margin.
+    fn compute_lane_start_skip_margins(
+        &self,
+        cut: usize,
+        buffer_end: usize,
+        guard_len: u64,
+    ) -> usize {
+        if cut >= buffer_end {
+            return buffer_end;
+        }
+        // The sequence holding the cut, or the first after it.
+        let index = (self.sequences).partition_point(|sequence| {
+            sequence.bases_start + sequence.bases_len <= cut
+        });
+        let sequence = &self.sequences[index];
+        if cut <= sequence.bases_start {
+            return cut;
+        }
+        let first_base = self.stream_bases[index];
+        let offset = (cut - sequence.bases_start) as u64;
+        let bases = sequence.bases_len as u64;
+        let destinations = &self.copy_destinations;
+        // Near its end, as it ends at a skip with a margin before it.
+        let at = destinations.partition_point(|copy| copy.start_base < first_base + bases);
+        if let Some(copy) = destinations.get(at)
+            && copy.start_base == first_base + bases
+            && copy.margin_before > 0
+            && bases - offset <= guard_len
+        {
+            return sequence.bases_start + sequence.bases_len;
+        }
+        // Near its start, as it starts at a skip's end with a margin after it.
+        let at = destinations.partition_point(|copy| copy.start_base + (copy.bases as u64) < first_base);
+        if let Some(copy) = destinations.get(at)
+            && copy.start_base + copy.bases as u64 == first_base
+            && copy.margin_after > 0
+            && offset < guard_len
+        {
+            return sequence.bases_start;
+        }
+        cut
+    }
+
     /// The sequence `description` describes, which has to be one of this buffer's.
     pub fn sequence(
         &self,
@@ -197,6 +319,8 @@ impl SequenceBuffer {
         self.lz = None;
         self.stream_bases.clear();
         self.copy_destinations.clear();
+        self.source_base_ranges.clear();
+        self.lane_starts_in_buffer.clear();
     }
 
     /// Empties it for an input of `format`, with room for `bases` bytes of bases and `ident` of

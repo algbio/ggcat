@@ -19,7 +19,7 @@ use minimizer_bucketing::resplit_bucket::RewriteBucketCompute;
 use minimizer_bucketing::{
     GenericMinimizerBucketing, MinimizerBucketingCommonData, MinimizerBucketingExecutor,
     MinimizerBucketingExecutorFactory, MinimizerInputSequence,
-    MinimzerBucketingFilesReaderInputPacket, PushSequenceInfo,
+    MinimzerBucketingFilesReaderInputPacket, NO_STREAM_BASE, PushSequenceInfo,
 };
 use parallel_processor::buckets::{BucketsCount, MultiChunkBucket};
 use parallel_processor::fast_smart_bucket_sort::FastSortable;
@@ -302,6 +302,8 @@ impl<CX: ColorsManager> MinimizerBucketingExecutor<DumperMinimizerBucketingExecu
                     minimizer_pos: 0,
                     flags: 0,
                     rc: false,
+                    start_base: NO_STREAM_BASE,
+                    lane: 0,
                     cuts: 0,
                 });
                 last_index = index + 1;
@@ -322,6 +324,8 @@ impl<CX: ColorsManager> MinimizerBucketingExecutor<DumperMinimizerBucketingExecu
             minimizer_pos: 0,
             flags: 0,
             rc: false,
+            start_base: NO_STREAM_BASE,
+            lane: 0,
             cuts: 0,
         });
     }

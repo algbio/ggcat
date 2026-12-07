@@ -171,27 +171,43 @@ impl BufferMinimizers {
         let (k, m, window_bases) = (self.k, self.m, self.window + self.m - 1);
         let start = first.bases_start;
         let count = last.bases_start + last.bases_len - start;
-        let lanes = PackedLanes::<SIMD_LANES>::new(buffer.bases(), start, count, k - 1);
+        // Each lane's bases: from its start to `k - 1` bases past the next one's, so that each
+        // k-mer is whole in one lane only. The packets of a stream with counted LZ copies place
+        // their lanes' starts (see `SequenceBuffer::lane_starts_in_buffer`), so that no copy's
+        // margin is cut by a lane's edge; any other buffer is split evenly.
+        let (lanes, bounds) = match buffer.lane_starts_in_buffer() {
+            [] => {
+                let lanes = PackedLanes::<SIMD_LANES>::new(buffer.bases(), start, count, k - 1);
+                let lane_bases = lanes.lane_bases();
+                (lanes, lanes.offsets().map(|offset| (offset, offset + lane_bases)))
+            }
+            starts => {
+                let starts: [usize; SIMD_LANES] = starts.try_into().unwrap_or_else(|_| {
+                    panic!("{} lane starts for {SIMD_LANES} lanes", starts.len())
+                });
+                let end = start + count;
+                let lanes = PackedLanes::with_lane_starts(buffer.bases(), starts, end, k - 1);
+                let bounds = std::array::from_fn(|lane| match lane + 1 < SIMD_LANES {
+                    true => (starts[lane], (starts[lane + 1] + k - 1).min(end)),
+                    false => (starts[lane], end),
+                });
+                (lanes, bounds)
+            }
+        };
         // Lanes shorter than an m-mer have no window either.
         let Ok(hashes) = CanonicalNtHashLanes::new(lanes, m) else {
             return;
         };
-        let (offsets, lane_bases) = (lanes.offsets(), lanes.lane_bases());
-        let next_part = |index, offset| {
-            LanePart::first_from(
-                descriptions,
-                index,
-                (offset, offset + lane_bases),
-                k,
-                window_bases,
-            )
+        let offsets = lanes.offsets();
+        let next_part = |index, lane: usize| {
+            LanePart::first_from(descriptions, index, bounds[lane], k, window_bases)
         };
-        let mut cursors = offsets.map(|offset| LaneCursor {
+        let mut cursors: [LaneCursor; SIMD_LANES] = std::array::from_fn(|lane| LaneCursor {
             part: next_part(
                 descriptions.partition_point(|sequence| {
-                    sequence.bases_start + sequence.bases_len <= offset
+                    sequence.bases_start + sequence.bases_len <= bounds[lane].0
                 }),
-                offset,
+                lane,
             ),
             run_start: 0,
             continues: false,
@@ -213,7 +229,7 @@ impl BufferMinimizers {
                 // The lane's runs come in order: the parts whose windows all come before this
                 // run are done with.
                 while cursor.part.windows_end() <= run_start {
-                    cursor.part = next_part(cursor.part.sequence + 1, offset);
+                    cursor.part = next_part(cursor.part.sequence + 1, lane);
                 }
                 // The run trimmed to each part it has windows of: nearly always all in the
                 // cursor's. A unique minimizer is in every window of its run, so in one part
@@ -254,7 +270,7 @@ impl BufferMinimizers {
                         break;
                     }
                     // The run goes on past the part, which no later run reaches.
-                    cursor.part = next_part(part.sequence + 1, offset);
+                    cursor.part = next_part(part.sequence + 1, lane);
                 }
             },
         );

@@ -7,6 +7,7 @@
 //! [`PacketStamps`].
 
 use super::*;
+use crate::copyback_tracker::sources::SourceRangeBuilder;
 use crate::sequence_buffer::LzPacketInfo;
 
 /// What the writer keeps to stamp the packets of a stream with LZ copies being counted: each
@@ -24,17 +25,26 @@ pub(super) struct PacketStamps {
     /// No hand-over before the front reaches this base: a skip's region, from the stop before
     /// it to its end margin, stays in one packet. Checked in debug builds.
     pub(super) no_cut_before: u64,
+    /// The bases of a copy's margin, which no lane's edge may cut: see
+    /// [`SequenceBuffer::compute_lane_starts`].
+    copy_margin: u64,
+    /// The copies' sources, turned into each packet's source ranges as the parser passes them:
+    /// see [`SequenceBuffer::source_base_ranges`].
+    pub(super) source_range_builder: SourceRangeBuilder,
 }
 
 impl PacketStamps {
-    /// The stamps of the stream `stream`, from its first packet.
-    pub(super) fn new(stream: u64) -> Self {
+    /// The stamps of the stream `stream`, from its first packet, its copies' margins `copy_margin`
+    /// bases.
+    pub(super) fn new(stream: u64, copy_margin: u64) -> Self {
         Self {
             stream,
             next_packet: 0,
             cut: 0,
             window: 0,
             no_cut_before: 0,
+            copy_margin,
+            source_range_builder: SourceRangeBuilder::new(),
         }
     }
 
@@ -72,6 +82,9 @@ pub(super) struct BufferWriter {
     /// Whether each sequence handed over comes with the index of its record, in the buffer's
     /// `record_indices`: see [`SequenceParser::with_record_indices`].
     pub(super) record_indices: bool,
+    /// The lanes whose starts each stamped packet places, none with 0: see
+    /// [`SequenceParser::with_packet_lane_count`].
+    pub(super) packet_lane_count: usize,
     /// The sequences parsed and not handed over yet, the current record's header and bases
     /// included.
     pub(super) buffer: SequenceBuffer,
@@ -149,6 +162,7 @@ impl BufferWriter {
             bases_capacity,
             ident_capacity,
             record_indices: false,
+            packet_lane_count: 0,
             buffer: SequenceBuffer::new(),
             next_buffer: SequenceBuffer::new(),
             record_ident_start: 0,
@@ -168,8 +182,12 @@ impl BufferWriter {
         }
     }
 
-    /// Empties the buffers, for a new input of `format`.
+    /// Empties the buffers, for a new input of `format`: the line the last one ended in, with
+    /// no line end, ends with it.
     pub(super) fn restart(&mut self, format: DnaSequencesFileType) {
+        if let Some(packets) = &mut self.packets {
+            packets.source_range_builder.end_input(self.front_base);
+        }
         let (bases, ident) = self.buffer_room();
         for buffer in [&mut self.buffer, &mut self.next_buffer] {
             buffer.prepare(format, bases, ident);
@@ -382,6 +400,29 @@ impl BufferWriter {
         }
     }
 
+    /// A FASTA sequence line of a tracked input starts at stream offset `line_start_offset`, at the
+    /// front: with counted LZ copies, for the source ranges (see
+    /// [`SourceRangeBuilder::start_line`]).
+    #[inline(always)]
+    pub(super) fn on_sequence_line_start(&mut self, line_start_offset: u64) {
+        if let Some(packets) = &mut self.packets {
+            packets
+                .source_range_builder
+                .start_line(line_start_offset, self.front_base);
+        }
+    }
+
+    /// The FASTA sequence line of a tracked input the parser is in ends at stream offset
+    /// `newline_offset`, at the front: see [`Self::on_sequence_line_start`].
+    #[inline(always)]
+    pub(super) fn on_sequence_line_end(&mut self, newline_offset: u64) {
+        if let Some(packets) = &mut self.packets {
+            packets
+                .source_range_builder
+                .end_line(newline_offset, self.front_base);
+        }
+    }
+
     /// Whether the buffers handed over are packets, stamped: of a tracked input, with counted
     /// LZ copies.
     #[inline(always)]
@@ -450,6 +491,19 @@ impl BufferWriter {
                 packets.no_cut_before
             );
             self.buffer.lz = Some(packets.stamp(self.front_base, false));
+            // The next buffer repeats at most this many bases of a record split in the middle.
+            let carried = self.copyback_size.unwrap_or(0).max(self.min_length) as u64;
+            let carry_from = self.front_base.saturating_sub(carried);
+            (packets.source_range_builder).emit_packet_ranges(
+                self.front_base,
+                carry_from,
+                &mut self.buffer.source_base_ranges,
+            );
+            if self.packet_lane_count > 0 {
+                let margin = packets.copy_margin;
+                self.buffer
+                    .compute_lane_starts(self.packet_lane_count, margin);
+            }
         }
         let next = std::mem::take(&mut self.next_buffer);
         let full = std::mem::replace(&mut self.buffer, next);

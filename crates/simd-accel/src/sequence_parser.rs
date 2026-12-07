@@ -236,7 +236,7 @@ impl SequenceParser {
             "a stream started before the last ended"
         );
         self.writer.front_base = 0;
-        self.writer.packets = counted.map(PacketStamps::new);
+        self.writer.packets = counted.map(|stream| PacketStamps::new(stream, copy_margin as u64));
         self.stops.copy_margin = copy_margin as u64;
         self.stops.skip_end = 0;
     }
@@ -313,7 +313,17 @@ impl SequenceParser {
             counting.then_some(&mut self.writer.buffer.copy_destinations),
         );
         self.writer.end_record(exchange_buffer);
+        let front = self.writer.front_base;
         self.writer.front_base += skip.bases;
+        if let Some(packets) = &mut self.writer.packets {
+            let front_after = self.writer.front_base;
+            (packets.source_range_builder).advance_over_skip(
+                position,
+                position + skip.bytes,
+                front,
+                front_after,
+            );
+        }
         if counting {
             // Its end margin, the last of its region, in the packet too.
             let after = (self.writer.buffer.copy_destinations.last())
@@ -393,6 +403,9 @@ pub struct ParserSettings {
     pub copybacks_min_len: u32,
     /// How many bases each copy loses at each end: see [`LzMode::copy_margin`].
     pub copy_margin: u32,
+    /// The lanes of the SIMD minimizer finder whose starts each packet of a counted stream
+    /// places, none with 0: see [`SequenceParser::with_packet_lane_count`].
+    pub packet_lane_count: usize,
 }
 
 impl ParserSettings {
@@ -406,6 +419,7 @@ impl ParserSettings {
             self.bases_capacity,
             self.ident_capacity,
         );
+        let parser = parser.with_packet_lane_count(self.packet_lane_count);
         if self.record_indices {
             parser.with_record_indices()
         } else {
@@ -486,6 +500,14 @@ impl SequenceParser {
         self
     }
 
+    /// The same parser, placing the starts of `lane_count` lanes of the SIMD minimizer finder on
+    /// each packet of a stream whose copies are counted (see
+    /// [`SequenceBuffer::lane_starts_in_buffer`]); none with 0.
+    pub fn with_packet_lane_count(mut self, lane_count: usize) -> Self {
+        self.writer.packet_lane_count = lane_count;
+        self
+    }
+
     /// How many records the parser has read since it was made, across [`Self::reset`], so that
     /// the files of an archive are counted as one input: every record whose header line ended,
     /// those with no sequence kept included, and in FASTA the lines before the first header,
@@ -549,6 +571,12 @@ impl SequenceParser {
         mut exchange_buffer: impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) {
         self.writer.tracked_input = true;
+        // The sources of the chunk's copies, known before its bytes are parsed.
+        let sources = tracker.source_events_mut();
+        match &mut self.writer.packets {
+            Some(packets) => packets.source_range_builder.push_source_events(sources),
+            None => sources.clear(),
+        }
         self.parse_with_kernel(data, offset, tracker, &mut exchange_buffer);
     }
 
