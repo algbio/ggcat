@@ -31,17 +31,6 @@ INLINE_TESTS_ALLOWED = {
     "crates/hashes/src/cn_rkhash.rs",
     # Not compiled (`// mod benchmarks;` in main.rs).
     "crates/cmdline/src/benchmarks.rs",
-    # Modified by the uncommitted LZ-copyback work: their tests move in step 4 of
-    # plans/dev-layout.md. Remove these entries then.
-    "crates/io/src/simd.rs",
-    "crates/io/src/binary_reader.rs",
-    "crates/io/src/binary_reader/in_place.rs",
-    "crates/simd-accel/src/copyback_tracker.rs",
-    "crates/simd-accel/src/copyback_tracker/base_run_history.rs",
-    "crates/simd-accel/src/sequence_parser.rs",
-    "crates/sequence_output/src/sequences_joiner.rs",
-    "crates/utils/src/inline_vec.rs",
-    "crates/minimizer_bucketing/src/deduplicator.rs",
 }
 
 # Rule 4: files allowed to hold `"GGCAT_` literals outside crates/config/.

@@ -34,6 +34,12 @@
 //!    few records stands the bucket down for a while (step 2).
 //!
 //! `output.rs` holds the places a drain or a bypass writes to.
+//!
+//! Wide records already folded, the LZ pairing's held superkmers with their
+//! multiplicities, skip every step: `wide.rs` builds them, and
+//! [`BoundedDeduplicator::add_wide_record`] appends them to a lock-free double
+//! buffer of their own, whose full halves go to the output bucket as they are,
+//! whether the bucket folds or stands down.
 
 mod bypass;
 mod decoder;
@@ -44,12 +50,15 @@ mod formats;
 mod output;
 mod store;
 #[cfg(test)]
-mod tests;
+#[path = "../../../dev/minimizer_bucketing/deduplicator/tests.rs"]
+pub(crate) mod tests;
+mod wide;
 
 pub use bypass::BypassPolicy;
 pub use dispatcher::DeduplicatingDispatcher;
 pub use formats::DedupExtraData;
 pub use output::{BucketOutput, DedupOutput, LazyBucketOutput, LazyBuckets};
+pub use wide::{WideRecordEncoder, WideRecordSerializer};
 
 use bypass::{BypassSwitch, Window};
 use decoder::NarrowDecoder;
@@ -59,6 +68,7 @@ use io::concurrent::temp_reads::extra_data::SequenceExtraDataConsecutiveCompress
 use parallel_processor::buckets::ChunkingStatus;
 use parking_lot::Mutex;
 use store::FoldStore;
+use wide::WideOutputBuffer;
 
 /// How many times an append retries the buffers before processing itself
 /// inline. Bounds the starvation of a thread that keeps losing the seal race;
@@ -84,6 +94,8 @@ pub struct BoundedDeduplicator<
     state: Mutex<DedupState<MultipleData, FlagsCount>>,
     /// Where drains write.
     output: O,
+    /// The wide records written as they are, on their way to `output`.
+    wide_output: WideOutputBuffer,
 }
 
 /// Everything a walk touches. Held behind one mutex, so processing is
@@ -154,6 +166,7 @@ impl<
                 window: Window::new(policy),
             }),
             output,
+            wide_output: WideOutputBuffer::new(),
         }
     }
 
@@ -201,6 +214,14 @@ impl<
         } else {
             ChunkingStatus::SameChunk
         }
+    }
+
+    /// Appends one wide record already folded (see [`WideRecordEncoder`]): it
+    /// goes to the output as it is, through a buffer of its own, whether the
+    /// bucket folds or stands down. Callable from any thread; returns whether
+    /// writing a full buffer started a new chunk.
+    pub fn add_wide_record(&self, record: &[u8]) -> ChunkingStatus {
+        self.wide_output.append(record, &self.output)
     }
 
     /// Retires the buffer that was full at `full_epoch` and walks it, unless
@@ -269,12 +290,14 @@ impl<
         }
     }
 
-    /// Processes both buffers, drains what is left and flushes the output.
+    /// Writes the wide records left, processes both buffers, drains what is
+    /// left and flushes the output.
     ///
     /// Takes `&self` so a deduplicator that lives in a shared array can be
     /// finished in place. Every appender must have been joined first: this makes
     /// no attempt to exclude one.
     pub fn finish(&self) {
+        self.wide_output.flush(&self.output);
         let mut state = self.state.lock();
         self.intake.seal_both(|data| self.walk(&mut state, data));
         let DedupState {

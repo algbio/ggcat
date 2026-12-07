@@ -9,20 +9,30 @@ mod reader;
 pub mod resplit_bucket;
 pub mod split_buckets;
 
+#[path = "../../../dev/minimizer_bucketing/diagnostics.rs"]
+mod diagnostics;
+
 use crate::compaction_queue::CompactionQueue;
 use crate::compactor::BucketsCompactor;
 use crate::deduplicator::{
     BoundedDeduplicator, BucketOutput, BypassPolicy, DedupExtraData, DeduplicatingDispatcher,
-    LazyBucketOutput, LazyBuckets, deduplicator_memory,
+    LazyBucketOutput, LazyBuckets, WideRecordEncoder, WideRecordSerializer,
+    deduplicator_memory,
 };
-use crate::lz_superkmers::{HeldSuperkmerLanes, StagedSuperkmer, has_stream_base_position};
+use crate::lz_superkmers::{
+    FinishedStreamFiles, HeldSuperkmerLanes, LzStreamRegistry, PairingJob, PairingQueue,
+    PairingScratch, StagedPacket, StagedSuperkmer, Verdict, decode_colors,
+    has_stream_base_position, pair_shard, split_into_pairing_jobs,
+};
 use crate::queue_data::MinimizerBucketingQueueData;
 use crate::reader::MinimizerBucketingFilesReader;
 use bincode::{Decode, Encode};
 use config::{
-    BucketIndexType, DEFAULT_PER_CPU_BUFFER_SIZE, MINIMIZER_BUCKETS_COMPACTED_CHECKPOINT_SIZE,
-    MINIMIZER_DEDUPLICATION_MEMORY, READ_INTERMEDIATE_CHUNKS_SIZE, SwapPriority,
+    BucketIndexType, DEFAULT_PER_CPU_BUFFER_SIZE, KEEP_FILES,
+    MINIMIZER_BUCKETS_COMPACTED_CHECKPOINT_SIZE, MINIMIZER_DEDUPLICATION_MEMORY,
+    READ_INTERMEDIATE_CHUNKS_SIZE, SwapPriority,
 };
+use crossbeam::channel::{Receiver, Sender};
 use ggcat_logging::stats;
 use hashes::HashableSequence;
 use io::compressed_read::CompressedRead;
@@ -42,7 +52,7 @@ use parallel_processor::execution_manager::executor::{
     AddressProducer, AsyncExecutor, ExecutorAddressOperations, ExecutorReceiver, RecvOr,
 };
 use parallel_processor::execution_manager::packet::PacketsPool;
-use parallel_processor::execution_manager::scheduler::Scheduler;
+use parallel_processor::execution_manager::scheduler::{Scheduler, run_blocking_op};
 use parallel_processor::execution_manager::thread_pool::ExecThreadPool;
 use parallel_processor::memory_data_size::MemoryDataSize;
 use parallel_processor::memory_fs::file::internal::MemoryFileMode;
@@ -368,9 +378,17 @@ pub struct MinimizerBucketingExecutionContext<
     /// How the readers parse their inputs into the packets' buffers.
     pub parser_settings: ParserSettings,
 
+    /// The counting streams' commits, when the LZ copies are counted: see
+    /// [`lz_superkmers::stream`].
+    pub counting_streams: Option<LzStreamRegistry>,
+
     /// The buckets waiting for a compaction, which the compute threads run when no packet is
     /// waiting for them: see [`compaction_queue`].
     pub compactions: CompactionQueue,
+
+    /// The pairing jobs of the counted streams, which the compute threads run: see
+    /// [`lz_superkmers::pairing`].
+    pub pairing_queue: PairingQueue,
 
     pub forward_only: bool,
 }
@@ -408,15 +426,16 @@ fn uncompacted_bucket_init() -> <UncompactedWriter as LockFreeBucket>::InitData 
     )
 }
 
-/// One deduplicator per uncompacted bucket, shared by every bucketing thread.
-type Deduplicators<MultipleData, Executor> = Vec<
-    BoundedDeduplicator<
-        MultipleData,
-        <Executor as MinimizerBucketingExecutorFactory>::FlagsCount,
-        BucketOutput<UncompactedWriter>,
-        LazyBucketOutput<UncompactedWriter>,
-    >,
+/// The deduplicator of one uncompacted bucket.
+type BucketDeduplicator<MultipleData, Executor> = BoundedDeduplicator<
+    MultipleData,
+    <Executor as MinimizerBucketingExecutorFactory>::FlagsCount,
+    BucketOutput<UncompactedWriter>,
+    LazyBucketOutput<UncompactedWriter>,
 >;
+
+/// One deduplicator per uncompacted bucket, shared by every bucketing thread.
+type Deduplicators<MultipleData, Executor> = Vec<BucketDeduplicator<MultipleData, Executor>>;
 
 /// A bucketing thread's dispatcher to the deduplicators.
 type ExecDispatcher<'a, MultipleData, Executor> = DeduplicatingDispatcher<
@@ -426,6 +445,157 @@ type ExecDispatcher<'a, MultipleData, Executor> = DeduplicatingDispatcher<
     BucketOutput<UncompactedWriter>,
     LazyBucketOutput<UncompactedWriter>,
 >;
+
+/// A bucketing thread's side of the LZ pairing (see [`lz_superkmers::pairing`]): its ends of the
+/// run's job queue, what its jobs reuse, and the encoder of their superkmers' wide records, which
+/// go with their multiplicities to their buckets' deduplicators, written as they are.
+struct ThreadPairing<
+    'a,
+    SingleData: SequenceExtraDataConsecutiveCompression + Sync + Send + Copy + 'static,
+    MultipleData: SequenceExtraDataCombiner<SingleDataType = SingleData> + DedupExtraData,
+    Executor: MinimizerBucketingExecutorFactory<ReadExtraData = SingleData> + Sync + Send + 'static,
+> {
+    context: &'a MinimizerBucketingExecutionContext<Executor>,
+    uncompacted_buckets: &'a MultiThreadBuckets<UncompactedWriter>,
+    /// One per bucket: their wide outputs take the superkmers paired.
+    deduplicators: &'a [BucketDeduplicator<MultipleData, Executor>],
+    /// `None` if the queue was closed before the thread started (it then has no packet to
+    /// commit), or once the thread is out of its packets.
+    job_sender: Option<Sender<PairingJob>>,
+    job_receiver: Receiver<PairingJob>,
+    scratch: PairingScratch,
+    /// The record bytes of the held superkmers: written as they are cut, read back by the jobs.
+    record_serializer: WideRecordSerializer<MultipleData, Executor::FlagsCount>,
+    /// Made by the thread's first job: it needs an extra data type that can be combined, which
+    /// the querier's and the dumper's bucketing lack, and they never pair.
+    wide_encoder: Option<WideRecordEncoder<MultipleData, Executor::FlagsCount>>,
+    colors_buffer: TempBuffer<SingleData>,
+}
+
+impl<
+    'a,
+    SingleData: SequenceExtraDataConsecutiveCompression + Sync + Send + Copy + 'static,
+    MultipleData: SequenceExtraDataCombiner<SingleDataType = SingleData> + DedupExtraData,
+    Executor: MinimizerBucketingExecutorFactory<ReadExtraData = SingleData> + Sync + Send + 'static,
+> ThreadPairing<'a, SingleData, MultipleData, Executor>
+{
+    /// The pairing of a thread writing to `uncompacted_buckets`, through their `deduplicators`.
+    fn new(
+        context: &'a MinimizerBucketingExecutionContext<Executor>,
+        uncompacted_buckets: &'a MultiThreadBuckets<UncompactedWriter>,
+        deduplicators: &'a [BucketDeduplicator<MultipleData, Executor>],
+    ) -> Self {
+        let (job_sender, job_receiver) = context.pairing_queue.clone_endpoints();
+        let k = context.common.k;
+        Self {
+            context,
+            uncompacted_buckets,
+            deduplicators,
+            job_sender,
+            job_receiver,
+            scratch: PairingScratch::default(),
+            record_serializer: WideRecordSerializer::new(k),
+            wide_encoder: None,
+            colors_buffer: SingleData::new_temp_buffer(),
+        }
+    }
+
+    /// Writes the superkmers of `job` to their buckets, with their multiplicities, as wide
+    /// records, queueing the compactions of the chunks they fill; `is_tail` if after this thread's
+    /// packets.
+    fn pair_job(
+        &mut self,
+        job: PairingJob,
+        is_tail: bool,
+        compactor: &mut Option<BucketsCompactor<SingleData, MultipleData, Executor::FlagsCount>>,
+    ) {
+        let Self {
+            context,
+            uncompacted_buckets,
+            deduplicators,
+            scratch,
+            record_serializer: records,
+            wide_encoder: encoder,
+            colors_buffer: colors,
+            ..
+        } = self;
+        let encoder = encoder.get_or_insert_with(|| WideRecordEncoder::new(context.common.k));
+        let started = PairingQueue::job_start_time();
+        let stats = pair_shard(
+            job,
+            scratch,
+            records,
+            |_, bucket, second_bucket, multiplicity, record| {
+                // Only uncoloured streams count.
+                let no_colors: SingleData = decode_colors(colors, &[], 0);
+                let wide_record =
+                    encoder.encode((second_bucket, multiplicity, record), no_colors, colors);
+                if let ChunkingStatus::NewChunk =
+                    deduplicators[bucket as usize].add_wide_record(wide_record)
+                {
+                    context.compactions.push(bucket);
+                }
+            },
+        );
+        context
+            .pairing_queue
+            .record_job_done(&stats, started, is_tail);
+        MinimizerBucketingExecWriter::<SingleData, MultipleData, Executor>::help_compact(
+            context,
+            uncompacted_buckets,
+            compactor,
+        );
+    }
+
+    /// Pairs a job waiting, if any, without blocking: returns whether it did.
+    fn try_pair_waiting_job(
+        &mut self,
+        compactor: &mut Option<BucketsCompactor<SingleData, MultipleData, Executor::FlagsCount>>,
+    ) -> bool {
+        let Ok(job) = self.job_receiver.try_recv() else {
+            return false;
+        };
+        self.pair_job(job, false, compactor);
+        true
+    }
+
+    /// Sends the pairing jobs of the streams of files `finished`, whose last commit is done; a
+    /// thread with no sender pairs them itself.
+    fn dispatch_finished_streams(
+        &mut self,
+        finished: Vec<FinishedStreamFiles>,
+        compactor: &mut Option<BucketsCompactor<SingleData, MultipleData, Executor::FlagsCount>>,
+    ) {
+        for files in finished {
+            for job in split_into_pairing_jobs(&files, KEEP_FILES.load(Ordering::Relaxed)) {
+                match &self.job_sender {
+                    Some(sender) => self.context.pairing_queue.send_job(sender, job),
+                    None => self.pair_job(job, false, compactor),
+                }
+            }
+        }
+    }
+
+    /// Once the thread is out of its packets: pairs the jobs left, blocking until the last
+    /// sender is dropped, by the last thread out of its packets, so that every thread pairs
+    /// until no job is left to send.
+    fn close_and_pair_remaining(
+        &mut self,
+        counting_streams: Option<&LzStreamRegistry>,
+        compactor: &mut Option<BucketsCompactor<SingleData, MultipleData, Executor::FlagsCount>>,
+    ) {
+        // No packet is left for any thread: none starts a commit, and so a sender, from now.
+        self.context.pairing_queue.drop_shared_sender();
+        if let Some(lz_streams) = counting_streams {
+            self.dispatch_finished_streams(lz_streams.take_finished_files(), compactor);
+        }
+        self.job_sender = None;
+        while let Ok(job) = run_blocking_op(|| self.job_receiver.recv()) {
+            self.pair_job(job, true, compactor);
+        }
+    }
+
+}
 
 struct WriterContext<
     MultipleData: DedupExtraData,
@@ -460,10 +630,14 @@ impl<
             .expect("the deduplicators were finalized while a writer was still running");
         let deduplicators = deduplicators_held.as_slice();
         let context = context.global.deref();
-        // The margin walks through the packet being cut, one per SIMD lane, each giving its
-        // lane's superkmers their verdicts as it finds them.
+        let lz_streams = context.counting_streams.as_ref();
+        // The held superkmers of the packet being cut, one buffer per SIMD lane, each given its
+        // verdict as its lane finds it: the margins' superkmers a counted stream's copies count
+        // through their sources dropped, the others' records written for the stream's superkmer
+        // file and staged for the commit, lane after lane.
         let mut lanes = HeldSuperkmerLanes::default();
         context.compactions.set_waker(ops.packets_waker());
+        context.pairing_queue.set_packets_waker(ops.packets_waker());
 
         let uncompacted_buckets_lock = context.uncompacted_buckets.lock();
         let uncompacted_buckets = uncompacted_buckets_lock.as_ref().unwrap().clone();
@@ -477,6 +651,13 @@ impl<
             DEFAULT_PER_CPU_BUFFER_SIZE.as_bytes() as usize,
             context.common.k,
         );
+        // The held superkmers of the counted streams, written with their multiplicities by
+        // their pairing.
+        let mut pairing = ThreadPairing::<SingleData, MultipleData, Executor>::new(
+            context,
+            &uncompacted_buckets,
+            deduplicators,
+        );
 
         drop(uncompacted_buckets_lock);
 
@@ -489,12 +670,16 @@ impl<
         );
 
         loop {
-            // A packet if one is waiting, else a queued compaction.
-            let packet = match ops.receive_packet_or(|| context.compactions.has_jobs()) {
+            // A packet if one is waiting, else a queued compaction or pairing job.
+            let packet = match ops.receive_packet_or(|| {
+                context.compactions.has_jobs() || context.pairing_queue.has_waiting_jobs()
+            }) {
                 RecvOr::Item(packet) => packet,
                 RecvOr::Woken => {
                     if let Some(bucket) = context.compactions.pop() {
                         Self::compact_bucket(context, &uncompacted_buckets, compactor, bucket);
+                    } else {
+                        pairing.try_pair_waiting_job(compactor);
                     }
                     continue;
                 }
@@ -553,16 +738,20 @@ impl<
 
                         if classified {
                             // Its verdict as its lane finds it (see
-                            // `HeldSuperkmerLanes::classify`), not acted upon yet: whatever it
-                            // is, the superkmer goes to its bucket.
+                            // `HeldSuperkmerLanes::classify`): to its stream's superkmer file, as
+                            // the packet's next held superkmer, and staged with its coordinates,
+                            // for its stream's commit, and its pairing to give it its
+                            // multiplicity; dropped, a skipped copy counting it through its
+                            // source; or, outside every source range, to its bucket at once, as no
+                            // copy counts through it. No colours: only uncoloured streams count.
                             let (k, m) = (context.common.k, context.common.m);
                             let bases = sequence.bases_count();
-                            // No such superkmer is longer: a duplicated minimizer's are cut where
+                            // No held superkmer is longer: a duplicated minimizer's are cut where
                             // its rightmost copy changes (`duplicate_positions`), as the margins
                             // need.
                             debug_assert!(
                                 bases <= 2 * k - m,
-                                "a superkmer of {bases} bases in a counted stream, over 2k - m"
+                                "a held superkmer of {bases} bases, over 2k - m"
                             );
                             let entry = StagedSuperkmer::new(
                                 position,
@@ -570,7 +759,30 @@ impl<
                                 bucket as u16,
                                 (flags, rc, cuts),
                             );
-                            let _verdict = lanes.classify(lane as usize, &entry);
+                            match lanes.classify(lane as usize, &entry) {
+                                Verdict::Drop => return,
+                                Verdict::Separate => {
+                                    let element = CompressedReadsBucketData::new_packed_opt_rc(
+                                        sequence,
+                                        flags,
+                                        second_bucket as u8,
+                                        rc,
+                                        minimizer_pos,
+                                    );
+                                    lanes.stage_separate_superkmer(
+                                        lane as usize,
+                                        entry,
+                                        second_bucket as u8,
+                                        |out| {
+                                            pairing
+                                                .record_serializer
+                                                .write_record_bytes(&element, out)
+                                        },
+                                    );
+                                    return;
+                                }
+                                Verdict::Normal => {}
+                            }
                         }
                         Self::write_superkmer(
                             context,
@@ -591,8 +803,19 @@ impl<
                     },
                 );
             }
-            if counted {
-                lanes.end_packet();
+            if let (Some(lz), Some(lz_streams)) = (buffer.lz_packet(), lz_streams) {
+                // Its held superkmers, lane after lane, in stream order: the local indices of its
+                // block, written before its staging, so that the stream's last commit finds every
+                // block written. Committed in stream order.
+                let staged = lanes.take_packet_staging();
+                let packet = StagedPacket {
+                    packet_info: lz.clone(),
+                    staging: staged,
+                };
+                lz_streams.stage_and_commit(packet, lanes.lane_record_bytes());
+                lanes.clear_lanes();
+                // The streams this thread's commits ended.
+                pairing.dispatch_finished_streams(lz_streams.take_finished_files(), compactor);
             }
 
             context
@@ -646,7 +869,13 @@ impl<
                         .get_formatted_counter_without_memory()
                 );
             }
+
+            // The packet back to its pool, then the pairing jobs waiting, without blocking.
+            drop(packet);
+            while pairing.try_pair_waiting_job(compactor) {}
         }
+
+        pairing.close_and_pair_remaining(lz_streams, compactor);
 
         // The compactions left, by every thread out of packets: each thread drains what it queued
         // after the others finished.
@@ -654,6 +883,8 @@ impl<
             Self::compact_bucket(context, &uncompacted_buckets, compactor, bucket);
         }
 
+        // Its wide records wait in the deduplicators, written when they finish.
+        drop(pairing);
         tmp_reads_buffer.finalize();
         drop(uncompacted_buckets);
     }
@@ -742,6 +973,14 @@ impl<
         {
             let status = receiver.wait_for_executors();
             if status.is_leader() {
+                if let Some(lz_streams) = &context.counting_streams {
+                    // Every packet is committed by now, every stream's marker last.
+                    assert!(
+                        lz_streams.has_no_open_streams(),
+                        "streams with LZ copies left uncommitted at the end of the bucketing"
+                    );
+                }
+                let started = ggcat_logging::STATS.then(std::time::Instant::now);
                 // Every thread has left `execute` by now, so every dispatcher
                 // has handed its partial buffers over and the deduplicators
                 // hold everything that has not reached a bucket yet. They have
@@ -754,6 +993,7 @@ impl<
                     // Releases the last reference each one holds to the buckets.
                     drop(deduplicators);
                 }
+                let drained = started.map(|started| started.elapsed());
 
                 let uncompacted = context.uncompacted_buckets.lock().take().unwrap();
                 *context.uncompacted_buckets_finalized.lock() = uncompacted
@@ -761,6 +1001,8 @@ impl<
                     .into_iter()
                     .map(|b| Mutex::new(b))
                     .collect();
+                diagnostics::log_bucketing_end_times(started, drained);
+                context.pairing_queue.log_summary();
 
                 // Only present if some bucket stood its deduplicator down.
                 if let Some(narrow) = context.narrow_buckets.take() {
@@ -905,6 +1147,15 @@ impl GenericMinimizerBucketing {
         target_chunk_size: u64,
         forward_only: bool,
     ) -> Vec<MultiChunkBucket> {
+        // The order of the held superkmers relies on a split carrying `k - 1` bases: a larger
+        // copyback would repeat whole k-mers in the next packet.
+        if lz_mode != LzMode::Off {
+            assert_eq!(
+                partial_read_copyback,
+                Some(k - 1),
+                "LZ copies are followed with a copyback of k - 1 bases only"
+            );
+        }
         let read_threads_count = max(1, threads_count / 2);
         let compute_threads_count = max(1, threads_count.saturating_sub(read_threads_count / 4));
 
@@ -972,6 +1223,23 @@ impl GenericMinimizerBucketing {
             None
         };
 
+        // Counting the skipped copies: the ordered commits of their streams (see
+        // `lz_superkmers::stream`).
+        let lz_streams = (lz_mode == LzMode::SkipAndCount).then(|| {
+            // A superkmer file's record names its bucket in 16 bits.
+            assert!(
+                buckets_count.total_buckets_count <= 1 << 16,
+                "counting LZ copies supports at most {} buckets, {} asked for",
+                1 << 16,
+                buckets_count.total_buckets_count
+            );
+            LzStreamRegistry::new(
+                output_path,
+                u32::try_from(*config::LZ_PAIRING_PACKETS_PER_SHARD)
+                    .expect("pairing shards of more than 4 Gi packets"),
+            )
+        });
+
         let global_context = Arc::new(MinimizerBucketingExecutionContext::<Executor> {
             uncompacted_buckets: Mutex::new(Some(uncompacted_buckets)),
             uncompacted_buckets_finalized: Mutex::new(vec![]),
@@ -1017,18 +1285,27 @@ impl GenericMinimizerBucketing {
                 // Only the packets of counted streams place them.
                 packet_lane_count: hashes::simd::SIMD_LANES,
             },
+            counting_streams: lz_streams,
             compactions: CompactionQueue::new(
                 buckets_count.total_buckets_count,
                 2 * compute_threads_count,
             ),
+            pairing_queue: PairingQueue::default(),
             read_threads_count,
             forward_only,
         });
 
         {
+            // Counting the skipped copies needs their superkmers held.
+            let holding = lz_mode == LzMode::SkipAndCount;
             // How many of the readers and compute threads run at once, unless
             // `BUCKETING_SCHEDULER_THREADS` says. A thread takes a slot back after each wait.
+            // Holding superkmers, the compute threads always have commits to run, and would keep
+            // the readers back from theirs after a wait: the readers' streams, whose commits are
+            // the longest work, would then go one or two at a time. So the readers get slots of
+            // their own.
             let scheduler_threads = match *config::BUCKETING_SCHEDULER_THREADS {
+                0 if holding => threads_count + read_threads_count,
                 0 => threads_count,
                 threads => threads,
             };

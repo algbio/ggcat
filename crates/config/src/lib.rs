@@ -245,6 +245,10 @@ tunables! {
     /// threads, plus the readers when superkmers are held, as their streams' commits are the
     /// longest work.
     pub const BUCKETING_SCHEDULER_THREADS: usize = 0;
+
+    /// The packets of a counted stream paired by one pairing job: each job writes the superkmers
+    /// held by this many consecutive packets of the stream to their buckets.
+    pub const LZ_PAIRING_PACKETS_PER_SHARD: u64 = 128;
 }
 
 /// Checks that the tunables that bound one another are in order. Each listed value must be at

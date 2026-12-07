@@ -1,6 +1,7 @@
 use crate::compressed_read::{CompressedRead, CompressedReadIndipendent};
 use crate::varint::{
-    BufVarintSource, VARINT_FLAGS_MAX_SIZE, VARINT_MAX_SIZE, VarintSource, encode_varint_to_vec,
+    BufVarintSource, VARINT_FLAGS_MAX_SIZE, VARINT_MAX_SIZE, VarintSource, decode_varint_flags,
+    encode_varint_to_vec,
 };
 use bincode::{Decode, Encode};
 use byteorder::ReadBytesExt;
@@ -322,6 +323,183 @@ pub struct CompressedReadsBucketDataSerializer<
     )>,
 }
 
+impl<
+    E: SequenceExtraDataConsecutiveCompression,
+    BucketMode: BucketModeOption,
+    MultiplicityMode: MultiplicityModeOption,
+    MinimizerMode: MinimizerModeOption,
+    FlagsCount: typenum::Unsigned,
+    AlignMode: AlignModeOption,
+>
+    CompressedReadsBucketDataSerializer<
+        E,
+        BucketMode,
+        MultiplicityMode,
+        MinimizerMode,
+        FlagsCount,
+        AlignMode,
+    >
+{
+    /// The bytes [`BucketItemSerializer::write_to`] writes for `element` after its second bucket
+    /// and its multiplicity, before its extra data: its length varint, with its minimizer
+    /// position and its flags, then its packed bases, reverse-complemented if it is. A record of
+    /// them, kept, is written again by [`Self::write_superkmer_from_record`] without encoding it.
+    #[inline(always)]
+    pub fn write_record_bytes(&self, element: &CompressedReadsBucketData<'_>, out: &mut Vec<u8>) {
+        let is_rc = matches!(element.read, ReadData::PlainRc(_))
+            || matches!(element.read, ReadData::PackedRc(_));
+
+        match element.read {
+            ReadData::Plain(read) | ReadData::PlainRc(read) => {
+                CompressedRead::from_plain_write_directly_to_buffer_with_flags::<
+                    MinimizerMode,
+                    FlagsCount,
+                >(
+                    read,
+                    out,
+                    self.min_size,
+                    element.minimizer_pos,
+                    self.min_size_log,
+                    element.flags,
+                    is_rc,
+                );
+            }
+            ReadData::Packed(read) | ReadData::PackedRc(read) => {
+                CompressedRead::encode_length::<MinimizerMode, FlagsCount>(
+                    out,
+                    read.size,
+                    self.min_size,
+                    element.minimizer_pos,
+                    self.min_size_log,
+                    element.flags,
+                );
+
+                if is_rc {
+                    read.copy_to_buffer_rc(out);
+                } else {
+                    read.copy_to_buffer(out);
+                }
+            }
+        }
+    }
+
+    /// The most bytes [`BucketItemSerializer::write_to`] writes for a superkmer of `base_count`
+    /// bases with the extra data `extra`: what [`BucketItemSerializer::get_size`] gives, and
+    /// what [`Self::write_superkmer_from_record`] writes at most.
+    #[inline(always)]
+    pub fn max_serialized_size(base_count: usize, extra: &E) -> usize {
+        base_count.div_ceil(4)
+            + extra.max_size()
+            + VARINT_FLAGS_MAX_SIZE
+            + if BucketMode::ENABLED { 1 } else { 0 }
+            + if MinimizerMode::ENABLED {
+                VARINT_FLAGS_MAX_SIZE * 2
+            } else {
+                0
+            }
+            + if MultiplicityMode::ENABLED {
+                VARINT_MAX_SIZE
+            } else {
+                0
+            }
+    }
+
+    /// The bytes of the record bytes [`Self::write_record_bytes`] wrote at the start of `record`,
+    /// the bases they hold, and their flags.
+    #[inline(always)]
+    pub fn decode_record_len_bases_flags(&self, record: &[u8]) -> (usize, usize, u8) {
+        let mut at = 0;
+        let (encoded, flags) = decode_varint_flags::<_, FlagsCount>(|| {
+            let byte = record.get(at).copied();
+            at += 1;
+            byte
+        })
+        .expect("record bytes cut short in their length");
+        let size = if MinimizerMode::ENABLED {
+            (encoded >> self.min_size_log) as usize + self.min_size
+        } else {
+            encoded as usize + self.min_size
+        };
+        (at + size.div_ceil(4), size, flags)
+    }
+
+    /// The parts of the record bytes [`Self::write_record_bytes`] wrote at the start of `record`:
+    /// see [`RecordHeader`].
+    #[inline(always)]
+    pub fn decode_record_header(&self, record: &[u8]) -> RecordHeader {
+        let mut at = 0;
+        let (encoded, flags) = decode_varint_flags::<_, FlagsCount>(|| {
+            let byte = record.get(at).copied();
+            at += 1;
+            byte
+        })
+        .expect("record bytes cut short in their length");
+        let (bases, minimizer_pos) = if MinimizerMode::ENABLED {
+            (
+                (encoded >> self.min_size_log) as usize + self.min_size,
+                (encoded & ((1 << self.min_size_log) - 1)) as u16,
+            )
+        } else {
+            (encoded as usize + self.min_size, 0)
+        };
+        RecordHeader {
+            record_byte_len: at + bases.div_ceil(4),
+            base_count: bases,
+            flags,
+            minimizer_pos,
+            packed_bases_start_byte: at,
+        }
+    }
+
+    /// Writes to `out` what [`BucketItemSerializer::write_to`] writes for a superkmer of
+    /// second bucket `second_bucket` and multiplicity `multiplicity` whose record bytes are
+    /// `record`, with the extra data `extra_data`: the record bytes copied, not encoded again.
+    /// The extra data is written as for a superkmer not reversed: only for one whose encoding
+    /// ignores the orientation, as an uncoloured one's does.
+    #[inline(always)]
+    pub fn write_superkmer_from_record(
+        &mut self,
+        second_bucket: u8,
+        multiplicity: u64,
+        record: &[u8],
+        extra_data: &E,
+        extra_data_buffer: &E::TempBuffer,
+        out: &mut Vec<u8>,
+    ) {
+        if BucketMode::ENABLED {
+            out.push(second_bucket);
+        }
+        if MultiplicityMode::ENABLED {
+            encode_varint_to_vec(out, multiplicity);
+        }
+        let (_, bases, flags) = self.decode_record_len_bases_flags(record);
+        out.extend_from_slice(record);
+        extra_data.encode_to_vec_extended(
+            extra_data_buffer,
+            out,
+            self.last_data,
+            bases,
+            false,
+            flags,
+        );
+        self.last_data = extra_data.obtain_last_data(self.last_data, false);
+    }
+}
+
+/// What the record bytes of a superkmer say of it, see
+/// [`CompressedReadsBucketDataSerializer::decode_record_header`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordHeader {
+    /// The bytes of the record bytes.
+    pub record_byte_len: usize,
+    /// Its bases, packed from `packed_bases_start_byte`.
+    pub base_count: usize,
+    pub flags: u8,
+    /// Its minimizer position, 0 in a format with none.
+    pub minimizer_pos: u16,
+    pub packed_bases_start_byte: usize,
+}
+
 #[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadsCheckpointData {
     pub target_subbucket: BucketIndexType,
@@ -571,3 +749,7 @@ pub mod helpers {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../../dev/io/concurrent/temp_reads/creads_utils/tests.rs"]
+mod tests;

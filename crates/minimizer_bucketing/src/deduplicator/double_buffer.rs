@@ -1,5 +1,7 @@
-//! Where appended slices wait to be walked: two buffers of M/2 that take
-//! appends from any number of threads without a lock.
+//! Where appended slices wait to be walked: two buffers that take appends from
+//! any number of threads without a lock. A deduplicator has two pairs: its
+//! intake, of M/2 each, and its wide output (see `wide.rs`), of a small fixed
+//! size each.
 //!
 //! `active_epoch` is monotone and the active buffer is `active_epoch & 1`; it is
 //! monotone rather than a flag so that "this is still the buffer I saw" stays
@@ -11,17 +13,19 @@
 //! every moment exactly the number of valid bytes, with no burnt space to
 //! recover.
 //!
-//! The thread whose reservation is refused seals: under the deduplicator's
-//! state lock, if the epoch is still the one it saw it is the sealer, bumps the
-//! epoch so no new appender enters, then takes the gate for *writing*, which
-//! waits out the appenders already inside. Only then is the buffer walked. The
-//! other buffer stays writable throughout, which is the point of having two.
+//! The thread whose reservation is refused seals: under its owner's seal lock
+//! (the deduplicator's state lock for the intake, the wide output's own lock
+//! for [`super::wide::WideOutputBuffer`]), if the epoch is still the one it saw
+//! it is the sealer, bumps the epoch so no new appender enters, then takes the
+//! gate for *writing*, which waits out the appenders already inside. Only then
+//! is the buffer walked. The other buffer stays writable throughout, which is
+//! the point of having two.
 //!
-//! **Lock order is `state` then `gate`, and only the state holder ever takes a
-//! gate write lock.** An appender holds a gate and never asks for `state` — it
-//! drops the guard before sealing, inside [`Slot::try_append`], so no caller can
-//! hold one across a seal. That is what keeps the two locks from closing a
-//! cycle.
+//! **Lock order is the seal lock then `gate`, and only the seal lock's holder
+//! ever takes a gate write lock.** An appender holds a gate and never asks for
+//! the seal lock — it drops the guard before sealing, inside
+//! [`Slot::try_append`], so no caller can hold one across a seal. That is what
+//! keeps the two locks from closing a cycle.
 
 use parking_lot::RwLock;
 use std::cell::UnsafeCell;
@@ -62,9 +66,10 @@ impl DoubleBuffer {
     /// Retires the buffer that was active at `observed_epoch` and passes its
     /// bytes to `walk`, unless another thread already has.
     ///
-    /// The caller must hold the deduplicator's state lock: that is what makes
-    /// the check and the bump one step, and what keeps the epoch from running
-    /// more than one ahead of the walking.
+    /// The caller must hold the lock its owner seals under (the deduplicator's
+    /// state lock for the intake, the seal lock for the wide output): that is
+    /// what makes the check and the bump one step, and what keeps the epoch from
+    /// running more than one ahead of the walking.
     pub(super) fn seal(&self, observed_epoch: usize, walk: impl FnOnce(&[u8])) {
         if self.active_epoch.load(Ordering::Relaxed) != observed_epoch {
             // Somebody sealed it already; the caller retries against whatever is
@@ -107,7 +112,7 @@ impl DoubleBuffer {
     }
 }
 
-/// One half of the double buffer: M/2 bytes, allocated once and never resized.
+/// One half of the double buffer: its capacity, allocated once and never resized.
 ///
 /// `Box<[UnsafeCell<u8>]>` rather than `UnsafeCell<Box<[u8]>>`, because the
 /// latter would force a transient `&mut Box<[u8]>` on every append and so
