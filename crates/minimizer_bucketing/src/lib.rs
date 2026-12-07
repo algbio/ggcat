@@ -3,6 +3,7 @@ pub mod compaction_queue;
 pub mod compactor;
 pub mod decode_helper;
 pub mod deduplicator;
+pub mod lz_superkmers;
 mod queue_data;
 mod reader;
 pub mod resplit_bucket;
@@ -14,6 +15,7 @@ use crate::deduplicator::{
     BoundedDeduplicator, BucketOutput, BypassPolicy, DedupExtraData, DeduplicatingDispatcher,
     LazyBucketOutput, LazyBuckets, deduplicator_memory,
 };
+use crate::lz_superkmers::{HeldSuperkmerLanes, StagedSuperkmer, has_stream_base_position};
 use crate::queue_data::MinimizerBucketingQueueData;
 use crate::reader::MinimizerBucketingFilesReader;
 use bincode::{Decode, Encode};
@@ -458,6 +460,9 @@ impl<
             .expect("the deduplicators were finalized while a writer was still running");
         let deduplicators = deduplicators_held.as_slice();
         let context = context.global.deref();
+        // The margin walks through the packet being cut, one per SIMD lane, each giving its
+        // lane's superkmers their verdicts as it finds them.
+        let mut lanes = HeldSuperkmerLanes::default();
         context.compactions.set_waker(ops.packets_waker());
 
         let uncompacted_buckets_lock = context.uncompacted_buckets.lock();
@@ -508,6 +513,13 @@ impl<
 
             // Already split at the bytes that are not ACGT, those shorter than k left out.
             let buffer = &input_packet.buffer;
+            // A packet of a stream whose copies are skipped and counted: only those are stamped.
+            let counted = buffer.lz_packet().is_some();
+            if counted {
+                let (destinations, sources) =
+                    (buffer.copy_destinations(), buffer.source_base_ranges());
+                lanes.begin_packet(destinations, sources, context.common.k as u64);
+            }
             sequences_count += buffer.len() as u64;
             total_bases += buffer
                 .descriptions()
@@ -524,6 +536,7 @@ impl<
                     context.common.buckets_count.normal_buckets_count_log,
                     context.common.second_buckets_count.normal_buckets_count_log,
                     |info| {
+                        let classified = counted && has_stream_base_position(&info);
                         let PushSequenceInfo {
                             bucket,
                             second_bucket,
@@ -533,11 +546,32 @@ impl<
                             extra_data,
                             temp_buffer,
                             rc,
-                            cuts: _,
-                            start_base: _,
-                            lane: _,
+                            start_base: position,
+                            lane,
+                            cuts,
                         } = info;
 
+                        if classified {
+                            // Its verdict as its lane finds it (see
+                            // `HeldSuperkmerLanes::classify`), not acted upon yet: whatever it
+                            // is, the superkmer goes to its bucket.
+                            let (k, m) = (context.common.k, context.common.m);
+                            let bases = sequence.bases_count();
+                            // No such superkmer is longer: a duplicated minimizer's are cut where
+                            // its rightmost copy changes (`duplicate_positions`), as the margins
+                            // need.
+                            debug_assert!(
+                                bases <= 2 * k - m,
+                                "a superkmer of {bases} bases in a counted stream, over 2k - m"
+                            );
+                            let entry = StagedSuperkmer::new(
+                                position,
+                                bases,
+                                bucket as u16,
+                                (flags, rc, cuts),
+                            );
+                            let _verdict = lanes.classify(lane as usize, &entry);
+                        }
                         Self::write_superkmer(
                             context,
                             &uncompacted_buckets,
@@ -556,6 +590,9 @@ impl<
                         );
                     },
                 );
+            }
+            if counted {
+                lanes.end_packet();
             }
 
             context

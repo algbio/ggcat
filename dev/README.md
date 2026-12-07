@@ -1,7 +1,9 @@
 # dev/
 
-Code for unit tests, the stats module and the environment
-reader for tunables. Nothing here is compiled into a normal release build.
+Code for unit tests, stats and the environment reader for tunables. Tests and the tunables
+reader are compiled only for tests and `--features tunables`. Stats are compiled in every build,
+so that their updates are type-checked, but they run only with `detailed-stats` (and in their
+crate's tests): without it the compiler removes them.
 
 ## Layout
 
@@ -13,7 +15,10 @@ dev/
 ├── stats/                   the real stats module of ggcat-logging (only with detailed-stats)
 └── <crate dir>/<module path>/
     ├── <name>.rs            a module's tests (usually `tests.rs`), or
-    └── <name>/mod.rs        the same, when the tests have child modules (beside mod.rs)
+    ├── <name>/mod.rs        the same, when the tests have child modules (beside mod.rs)
+    └── stats.rs             a module's diagnostic counters and their reports
+                             (`diagnostics.rs` where `stats` is taken, as by the
+                             `ggcat_logging::stats` macro in a crate root)
 ```
 
 The path under `dev/` mirrors the path under `crates/`, with `src/` dropped:
@@ -81,9 +86,15 @@ tunables! {
 ## Stats
 
 - `stats!(...)` statements compile to nothing without the `detailed-stats` feature. Use them for
-  process-wide records.
-- Per-instance counters in hot code use `if ggcat_logging::STATS { ... }` (added in step 4 of
-  `plans/dev-layout.md`), which is type-checked in every build.
+  process-wide records. Each thread records into its own shard, so no lock is shared between the
+  threads that record; `write_stats` merges the shards.
+- Per-instance diagnostic counters live in a struct in `dev/<crate>/<module>/stats.rs`, hooked
+  with no `#[cfg]`, and are updated with a one-line `stat!(self.stats.x += 1)`, which expands to
+  `if STATS { ... }`: type-checked in every build, removed by the compiler without
+  `detailed-stats`. In `minimizer_bucketing`, `lz_superkmers::STATS_ENABLED` is
+  `ggcat_logging::STATS || cfg!(test)`, as its tests check counters.
+- A counter that production reads (the algorithm, a check, or a log line a test parses) is not a
+  diagnostic: it stays a plain field next to the code that uses it.
 
 ## Commands
 

@@ -284,7 +284,6 @@ pub fn with_shard<R>(f: impl FnOnce(&mut StatsManager) -> R) -> R {
 }
 
 /// The records of every shard written so far, which each [`write_stats`] adds to.
-pub static STATS: Mutex<StatsManager> = Mutex::new(StatsManager::empty());
 static MERGED: Mutex<StatsManager> = Mutex::new(StatsManager::empty());
 
 /// The first start time set: the run's start is kept as an offset from it, which a new run in
