@@ -20,14 +20,17 @@ bincode = "2.0.1"
 
 [[bench]]
 name = "hashes-bench"
+path = "../../dev/hashes/benches/hashes-bench.rs"
 harness = false
 
 [[bench]]
 name = "simd-nthash-bench"
+path = "../../dev/hashes/benches/simd-nthash-bench.rs"
 harness = false
 
 [[bench]]
 name = "simd-minqueue-bench"
+path = "../../dev/hashes/benches/simd-minqueue-bench.rs"
 harness = false
 
 [dev-dependencies]

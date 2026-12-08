@@ -57,3 +57,7 @@ hash-rkarp = ["assembler/hash-rkarp", "querier/hash-rkarp", "dumper/hash-rkarp"]
 hash-forward = ["assembler/hash-forward", "querier/hash-forward", "dumper/hash-forward"]  # Support non-canonical hashing
 enable-colors = ["assembler/enable-colors", "querier/enable-colors", "dumper/enable-colors"] # Support colors
 enable-gfa = ["assembler/enable-gfa", "querier/enable-gfa", "dumper/enable-gfa"]    # Support gfa output
+
+[[test]]
+name = "circular_counters"
+path = "../../dev/api/integration/circular_counters.rs"

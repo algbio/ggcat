@@ -7,7 +7,9 @@ Rules (see dev/README.md):
    dev/<crate dir>/<module path of the hooking file>/<module name>.rs (or <module name>/mod.rs),
    and every file under dev/ (but for the listed non-test parts) is loaded by such a hook, or is a
    child module of a loaded file. Integration tests live in dev/<crate dir>/integration/, each
-   loaded by a `[[test]]` path in crates/<crate dir>/Cargo.toml.
+   loaded by a `[[test]]` path in crates/<crate dir>/Cargo.toml, and benchmarks in
+   dev/<crate dir>/benches/, each loaded by a `[[bench]]` path there. No crate keeps a tests/ or
+   benches/ folder.
 3. No inline `#[cfg(test)] mod <name> {` under crates/*/src, but in the files listed below.
 4. No `"GGCAT_...` string literal under crates/*/src outside crates/config/, but for the reserved
    `GGCAT_TEST_` prefix of variables read only by tests. Settings are `tunables!` entries.
@@ -106,23 +108,29 @@ def main():
                     if GGCAT_RE.search(line):
                         errors.append(f"{rel}:{number}: GGCAT_ literal outside config (use a tunables! entry)")
 
-    # Integration tests: `[[test]]` entries of the crates' Cargo.toml files.
+    # Integration tests and benchmarks: `[[test]]` and `[[bench]]` entries of the crates'
+    # Cargo.toml files.
     for crate in sorted(os.listdir("crates")):
         manifest = os.path.join("crates", crate, "Cargo.toml")
         if not os.path.isfile(manifest):
             continue
-        for section in open(manifest).read().split("[[test]]")[1:]:
-            section = section.split("\n[", 1)[0]
-            for target in TEST_PATH_RE.findall(section):
-                resolved = os.path.normpath(os.path.join("crates", crate, target))
-                if not os.path.isfile(resolved):
-                    errors.append(f"{manifest}: [[test]] points at missing {resolved}")
-                    continue
-                if resolved.startswith("dev/"):
-                    expected = f"dev/{crate}/integration/"
-                    if not resolved.startswith(expected):
-                        errors.append(f"{manifest}: [[test]] loads {resolved}, expected it under {expected}")
-                    loaded.add(resolved)
+        for folder in ("tests", "benches"):
+            if os.path.isdir(os.path.join("crates", crate, folder)):
+                errors.append(f"crates/{crate}/{folder}/: move it to dev/{crate}/ (see dev/README.md)")
+        text = open(manifest).read()
+        for kind, subdir in (("test", "integration"), ("bench", "benches")):
+            for section in text.split(f"[[{kind}]]")[1:]:
+                section = section.split("\n[", 1)[0]
+                for target in TEST_PATH_RE.findall(section):
+                    resolved = os.path.normpath(os.path.join("crates", crate, target))
+                    if not os.path.isfile(resolved):
+                        errors.append(f"{manifest}: [[{kind}]] points at missing {resolved}")
+                        continue
+                    if resolved.startswith("dev/"):
+                        expected = f"dev/{crate}/{subdir}/"
+                        if not resolved.startswith(expected):
+                            errors.append(f"{manifest}: [[{kind}]] loads {resolved}, expected it under {expected}")
+                        loaded.add(resolved)
 
     for dirpath, _, files in os.walk("dev"):
         for f in files:

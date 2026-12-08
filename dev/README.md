@@ -21,6 +21,8 @@ dev/
                              `ggcat_logging::stats` macro in a crate root)
 dev/<crate dir>/integration/<name>.rs
                              an integration test of the crate (what `crates/<dir>/tests/` would hold)
+dev/<crate dir>/benches/<name>.rs
+                             a benchmark of the crate (what `crates/<dir>/benches/` would hold)
 ```
 
 The path under `dev/` mirrors the path under `crates/`, with `src/` dropped:
@@ -46,6 +48,19 @@ path = "../../dev/io/integration/simd_equivalence.rs"
 ```
 
 They run as before: `cargo test -p ggcat_io --test simd_equivalence`.
+
+Benchmarks likewise live in `dev/<crate dir>/benches/`, each named with its path in a
+`[[bench]]` entry:
+
+```toml
+[[bench]]
+name = "parse-bench"
+path = "../../dev/simd-accel/benches/parse-bench.rs"
+harness = false
+```
+
+They run as before: `cargo bench -p ggcat_simd_accel --bench parse-bench`. No crate keeps a
+`tests/` or `benches/` folder; the layout check reports one.
 
 ## Hooks
 
@@ -106,7 +121,7 @@ tunables! {
 - Per-instance diagnostic counters live in a struct in `dev/<crate>/<module>/stats.rs`, hooked
   with no `#[cfg]`, and are updated with a one-line `stat!(self.stats.x += 1)`, which expands to
   `if STATS { ... }`: type-checked in every build, removed by the compiler without
-  `detailed-stats`. In `minimizer_bucketing`, `lz_superkmers::STATS_ENABLED` is
+  `detailed-stats`. In `minimizer_bucketing`, `lz_superkmers::STATS` is
   `ggcat_logging::STATS || cfg!(test)`, as its tests check counters.
 - A counter that production reads (the algorithm, a check, or a log line a test parses) is not a
   diagnostic: it stays a plain field next to the code that uses it.
