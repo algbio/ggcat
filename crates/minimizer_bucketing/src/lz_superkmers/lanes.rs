@@ -136,11 +136,13 @@ pub struct HeldSuperkmerLanes {
 
 impl HeldSuperkmerLanes {
     /// A packet whose skipped copies are `destinations`, in stream order, of `k`-mers, its source
-    /// ranges `source_base_ranges`, starts: the lanes are empty.
+    /// ranges `source_base_ranges`, and its sequences `sequences` in base coordinates, starts: the
+    /// lanes are empty.
     pub fn begin_packet(
         &mut self,
         destinations: &[CopyDestination],
         source_base_ranges: &[Range<u64>],
+        sequences: impl IntoIterator<Item = Range<u64>>,
         k: u64,
     ) {
         debug_assert!(
@@ -149,7 +151,7 @@ impl HeldSuperkmerLanes {
             "a packet started on lanes not cleared"
         );
         self.packet_copies
-            .begin_packet(destinations, source_base_ranges, k);
+            .begin_packet(destinations, source_base_ranges, sequences, k);
     }
 
     /// The verdict of `superkmer`, the next superkmer lane `lane` found (see

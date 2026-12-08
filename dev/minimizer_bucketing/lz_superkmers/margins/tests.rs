@@ -30,9 +30,19 @@ fn superkmer(
 
 /// The edges and the superkmers dropped, as their positions, `superkmers` found in lane `lanes[i]`
 /// each, in the order given, every base inside the packet's one source range: none goes to its
-/// bucket.
+/// bucket. The packet's sequences are not given: no margin is trimmed.
 fn run_in_lanes(superkmers: &[MarginSuperkmer], lanes: &[u8]) -> (CopyEdges, Vec<u64>) {
-    let (edges, verdicts) = verdicts_in_lanes(superkmers, lanes, &[copy()], &[0..u64::MAX]);
+    run_with_sequences(superkmers, lanes, &[])
+}
+
+/// [`run_in_lanes`], in a packet of the sequences `sequences`, whose gaps trim the margins.
+fn run_with_sequences(
+    superkmers: &[MarginSuperkmer],
+    lanes: &[u8],
+    sequences: &[std::ops::Range<u64>],
+) -> (CopyEdges, Vec<u64>) {
+    let (edges, verdicts) =
+        verdicts_in_lanes(superkmers, lanes, &[copy()], &[0..u64::MAX], sequences);
     assert!(!verdicts.contains(&Verdict::Normal));
     assert_eq!(edges.len(), 1);
     let edges = edges[0];
@@ -44,15 +54,17 @@ fn run_in_lanes(superkmers: &[MarginSuperkmer], lanes: &[u8]) -> (CopyEdges, Vec
 }
 
 /// The edges and each superkmer's verdict, `superkmers` found in lane `lanes[i]` each, in the
-/// order given, in a packet of the copies `destinations` and the source ranges `sources`.
+/// order given, in a packet of the copies `destinations`, the source ranges `sources` and the
+/// sequences `sequences`.
 fn verdicts_in_lanes(
     superkmers: &[MarginSuperkmer],
     lanes: &[u8],
     destinations: &[CopyDestination],
     sources: &[std::ops::Range<u64>],
+    sequences: &[std::ops::Range<u64>],
 ) -> (Vec<CopyEdges>, Vec<Verdict>) {
     let mut copies = PacketCopies::default();
-    copies.begin_packet(destinations, sources, K);
+    copies.begin_packet(destinations, sources, sequences.iter().cloned(), K);
     let mut walks: Vec<LaneMarginWalk> = (0..4).map(|_| LaneMarginWalk::default()).collect();
     let verdicts = (superkmers.iter().zip(lanes))
         .map(|(superkmer, &lane)| walks[lane as usize].classify(lane, &mut copies, superkmer))
@@ -199,7 +211,7 @@ fn a_kept_superkmer_goes_apart_only_inside_one_source_range() {
         superkmer(400, 420, Truncated, Truncated),
     ];
     let sources = [90..150, 160..300];
-    let (_, verdicts) = verdicts_in_lanes(&superkmers, &[0, 0, 0, 0, 1], &[], &sources);
+    let (_, verdicts) = verdicts_in_lanes(&superkmers, &[0, 0, 0, 0, 1], &[], &sources, &[]);
     assert_eq!(verdicts, [Separate, Separate, Normal, Separate, Normal]);
 }
 
@@ -219,9 +231,9 @@ fn a_superkmer_outside_the_sources_is_still_dropped_in_a_margin() {
         superkmer(2004, 2030, Split, Truncated),
     ];
     let lanes = [0; 8];
-    let (edges, verdicts) = verdicts_in_lanes(&superkmers, &lanes, &[copy()], &[]);
+    let (edges, verdicts) = verdicts_in_lanes(&superkmers, &lanes, &[copy()], &[], &[]);
     let (all_edges, all_verdicts) =
-        verdicts_in_lanes(&superkmers, &lanes, &[copy()], &[0..u64::MAX]);
+        verdicts_in_lanes(&superkmers, &lanes, &[copy()], &[0..u64::MAX], &[]);
     assert_eq!(edges, all_edges);
     assert_eq!(edges, [CopyEdges::new(986, 2012, true, true)]);
     assert_eq!(verdicts, [Normal, Normal, Drop, Drop, Drop, Drop, Normal, Normal]);
@@ -230,4 +242,83 @@ fn a_superkmer_outside_the_sources_is_still_dropped_in_a_margin() {
         verdict => *verdict,
     };
     assert!(verdicts.iter().map(as_kept).eq(all_verdicts));
+}
+
+/// A start margin with a byte that is not ACGT (988) before the skip: trimmed to the sequence the
+/// skip cuts, from 989, whose truncated first end is then a boundary, the start edge; the
+/// superkmer before the break is the destination's.
+#[test]
+fn a_start_margin_is_trimmed_to_the_sequence_the_skip_cuts() {
+    let superkmers = [
+        superkmer(975, 988, Truncated, Truncated),
+        superkmer(989, 1000, Truncated, Truncated),
+        superkmer(2000, 2012, Truncated, Split),
+        superkmer(2002, 2030, Split, Truncated),
+    ];
+    let sequences = [900..988, 989..1000, 2000..2100];
+    let (edges, dropped) = run_with_sequences(&superkmers, &[0; 4], &sequences);
+    assert_eq!(edges, CopyEdges::new(989, 2012, false, true));
+    assert_eq!(dropped, [989, 2000]);
+}
+
+/// A start margin whose bases after its last break (993) are fewer than k: no sequence reaches
+/// the skip, the trimmed margin holds no superkmer, and the copy's range takes it whole, from the
+/// break: the k-mers over the skip's start are the source's.
+#[test]
+fn a_start_margin_with_no_sequence_after_its_break_goes_to_the_range() {
+    let superkmers = [
+        superkmer(980, 993, Truncated, Truncated),
+        superkmer(2000, 2012, Truncated, Split),
+        superkmer(2002, 2030, Split, Truncated),
+    ];
+    let sequences = [900..993, 2000..2100];
+    let (edges, dropped) = run_with_sequences(&superkmers, &[0; 3], &sequences);
+    assert_eq!(edges, CopyEdges::new(993, 2012, false, true));
+    assert_eq!(dropped, [2000]);
+}
+
+/// The end margin mirrored, as in the archive that found it: bytes that are not ACGT from the
+/// skip's end to 2013, the next sequence from 2014. No sequence starts at the skip, the end margin
+/// holds no superkmer, and the range ends at the break; the superkmer after it is the
+/// destination's, though it crosses the margin's end.
+#[test]
+fn an_end_margin_with_no_sequence_before_its_break_goes_to_the_range() {
+    let superkmers = [
+        superkmer(970, 992, Truncated, Split),
+        superkmer(986, 1000, Split, Truncated),
+        superkmer(2014, 2040, Truncated, Split),
+    ];
+    let sequences = [900..1000, 2014..2100];
+    let (edges, dropped) = run_with_sequences(&superkmers, &[0; 3], &sequences);
+    assert_eq!(edges, CopyEdges::new(986, 2013, false, false));
+    assert_eq!(dropped, [986]);
+}
+
+/// An end margin trimmed to the sequence starting at the skip, up to its break at 2012: its
+/// truncated last end there is a boundary, the end edge; the superkmer past the break is the
+/// destination's.
+#[test]
+fn an_end_margin_is_trimmed_to_the_sequence_starting_at_the_skip() {
+    let superkmers = [
+        superkmer(970, 992, Truncated, Split),
+        superkmer(986, 1000, Split, Truncated),
+        superkmer(2000, 2012, Truncated, Truncated),
+        superkmer(2013, 2040, Truncated, Split),
+    ];
+    let sequences = [900..1000, 2000..2012, 2013..2100];
+    let (edges, dropped) = run_with_sequences(&superkmers, &[0; 4], &sequences);
+    assert_eq!(edges, CopyEdges::new(986, 2012, false, false));
+    assert_eq!(dropped, [986, 2000]);
+}
+
+/// Without the packet's sequences, the same truncations are no boundaries: the bases next to them
+/// could be the copy's, as at a lane's cut.
+#[test]
+#[should_panic(expected = "no superkmer boundary in its end margin")]
+fn an_end_margin_breaking_with_no_sequences_known_panics() {
+    run(&[
+        superkmer(970, 992, Truncated, Split),
+        superkmer(986, 1000, Split, Truncated),
+        superkmer(2014, 2040, Truncated, Split),
+    ]);
 }

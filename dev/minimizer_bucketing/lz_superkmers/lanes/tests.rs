@@ -7,7 +7,7 @@ type Held = (u64, usize, usize);
 /// the superkmer's first base (8 bytes), its bucket its length, then finishes the packet: its
 /// records, lane after lane, and its staging.
 fn cut(lanes: &mut HeldSuperkmerLanes, superkmers: &[Held]) -> (Vec<u8>, PacketStaging) {
-    lanes.begin_packet(&[], &[0..u64::MAX], 31);
+    lanes.begin_packet(&[], &[0..u64::MAX], std::iter::empty(), 31);
     for &(position, bases, lane) in superkmers {
         let entry = StagedSuperkmer::new(position, bases, bases as u16, (0b11, false, 0));
         assert_eq!(lanes.classify(lane, &entry), Verdict::Separate);

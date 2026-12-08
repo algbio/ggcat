@@ -6,7 +6,8 @@ Rules (see dev/README.md):
 2. Every hook into dev/ follows the mirror rule: the file it loads is
    dev/<crate dir>/<module path of the hooking file>/<module name>.rs (or <module name>/mod.rs),
    and every file under dev/ (but for the listed non-test parts) is loaded by such a hook, or is a
-   child module of a loaded file.
+   child module of a loaded file. Integration tests live in dev/<crate dir>/integration/, each
+   loaded by a `[[test]]` path in crates/<crate dir>/Cargo.toml.
 3. No inline `#[cfg(test)] mod <name> {` under crates/*/src, but in the files listed below.
 4. No `"GGCAT_...` string literal under crates/*/src outside crates/config/, but for the reserved
    `GGCAT_TEST_` prefix of variables read only by tests. Settings are `tunables!` entries.
@@ -42,6 +43,7 @@ DEV_NON_TEST = ("dev/README.md", "dev/check_layout.py", "dev/config/", "dev/stat
 HOOK_RE = re.compile(r'#\[path\s*=\s*"([^"]+)"\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;')
 INLINE_TEST_RE = re.compile(r'#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{')
 GGCAT_RE = re.compile(r'(?<![br#])"GGCAT_(?!TEST_)')
+TEST_PATH_RE = re.compile(r'^\s*path\s*=\s*"([^"]+)"', re.M)
 CHILD_RE = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;', re.M)
 
 
@@ -103,6 +105,24 @@ def main():
                 for number, line in enumerate(code.split("\n"), 1):
                     if GGCAT_RE.search(line):
                         errors.append(f"{rel}:{number}: GGCAT_ literal outside config (use a tunables! entry)")
+
+    # Integration tests: `[[test]]` entries of the crates' Cargo.toml files.
+    for crate in sorted(os.listdir("crates")):
+        manifest = os.path.join("crates", crate, "Cargo.toml")
+        if not os.path.isfile(manifest):
+            continue
+        for section in open(manifest).read().split("[[test]]")[1:]:
+            section = section.split("\n[", 1)[0]
+            for target in TEST_PATH_RE.findall(section):
+                resolved = os.path.normpath(os.path.join("crates", crate, target))
+                if not os.path.isfile(resolved):
+                    errors.append(f"{manifest}: [[test]] points at missing {resolved}")
+                    continue
+                if resolved.startswith("dev/"):
+                    expected = f"dev/{crate}/integration/"
+                    if not resolved.startswith(expected):
+                        errors.append(f"{manifest}: [[test]] loads {resolved}, expected it under {expected}")
+                    loaded.add(resolved)
 
     for dirpath, _, files in os.walk("dev"):
         for f in files:

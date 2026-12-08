@@ -19,6 +19,8 @@ dev/
     └── stats.rs             a module's diagnostic counters and their reports
                              (`diagnostics.rs` where `stats` is taken, as by the
                              `ggcat_logging::stats` macro in a crate root)
+dev/<crate dir>/integration/<name>.rs
+                             an integration test of the crate (what `crates/<dir>/tests/` would hold)
 ```
 
 The path under `dev/` mirrors the path under `crates/`, with `src/` dropped:
@@ -31,6 +33,19 @@ The path under `dev/` mirrors the path under `crates/`, with `src/` dropped:
 | `crates/x/src/a/mod.rs` | `dev/x/a/tests.rs` |
 
 `<crate dir>` is the folder name under `crates/` (for example `simd-accel`), not the package name.
+
+## Integration tests
+
+A crate's integration tests (built as their own crate against its public API) live in
+`dev/<crate dir>/integration/`, each named in the crate's `Cargo.toml`:
+
+```toml
+[[test]]
+name = "simd_equivalence"
+path = "../../dev/io/integration/simd_equivalence.rs"
+```
+
+They run as before: `cargo test -p ggcat_io --test simd_equivalence`.
 
 ## Hooks
 

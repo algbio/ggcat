@@ -703,7 +703,9 @@ impl<
             if counted {
                 let (destinations, sources) =
                     (buffer.copy_destinations(), buffer.source_base_ranges());
-                lanes.begin_packet(destinations, sources, context.common.k as u64);
+                let sequences = (buffer.stream_bases().iter().zip(buffer.descriptions()))
+                    .map(|(&start, sequence)| start..start + sequence.bases_len as u64);
+                lanes.begin_packet(destinations, sources, sequences, context.common.k as u64);
             }
             sequences_count += buffer.len() as u64;
             total_bases += buffer

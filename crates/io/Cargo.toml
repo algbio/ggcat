@@ -54,3 +54,8 @@ lz4 = "1.28.1"
 
 [features]
 support_kmer_counters = []
+
+# Integration tests live in dev/ (see dev/README.md).
+[[test]]
+name = "simd_equivalence"
+path = "../../dev/io/integration/simd_equivalence.rs"

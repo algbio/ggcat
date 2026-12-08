@@ -3,9 +3,18 @@
 //! each superkmer's verdict is given as its lane finds it ([`LaneMarginWalk::classify`]).
 //!
 //! A full copy's margins (see [`CopyDestination::margin_before`]) are the only bases of it the
-//! parser reads: `2k - m` bases before the skip, and as many after it, each one run of ACGT bases
-//! of one record, in the skip's packet (the copy tracker's reparse rules). The parser cuts the
-//! sequence at the skip: the start margin ends a sequence, the end margin starts one.
+//! parser reads: `2k - m` bases before the skip, and as many after it, of one record, in the
+//! skip's packet (the copy tracker's reparse rules). The parser cuts the sequence at the skip: the
+//! start margin ends a sequence, the end margin starts one.
+//!
+//! A margin can hold bytes that are not ACGT, such as `N`: the tracker sees lines, not bases.
+//! Each is a break of the sequence at both ends, the copy holding it at both, which no k-mer
+//! crosses. So each margin is first trimmed to the run of ACGT bases next to the skip, as the
+//! packet's sequences (split at those bytes) show: the start margin from the last break before
+//! the skip, the end margin up to the first after it (see [`PacketCopies::begin_packet`]). What is
+//! left is one run of ACGT bases, and a break at its outer end is a boundary like a split: from
+//! here on, the full copy is the trimmed one. A trimmed margin with no superkmer (its run shorter
+//! than `k`, so no sequence) has its edge at its outer end: the copy's range takes it whole.
 //!
 //! A superkmer is its run of `(k - 1)`-mer windows sharing a minimizer, with the window before
 //! the run and the one after, but at a part's edge. Its ends are of three kinds:
@@ -170,24 +179,63 @@ impl std::fmt::Debug for CopyEdges {
 }
 
 /// A copy's full copy and skip, in stream bases: `[full_start_base, full_end_base)` and
-/// `[skip_start_base, skip_end_base)`.
+/// `[skip_start_base, skip_end_base)`, the full copy's margins trimmed to the ACGT bases next to
+/// the skip (see the module's documentation). Per margin, `*_at_break`: the sequence the skip cuts
+/// there reaches past a byte that is not ACGT inside the copy, the margin trimmed at it, so a
+/// truncation there is a boundary; `*_empty`: no sequence reaches the skip there (the bases next
+/// to it, up to a break, fewer than `k`), so the margin holds no superkmer.
 #[derive(Copy, Clone, Debug)]
 struct CopyBounds {
     full_start_base: u64,
     skip_start_base: u64,
     skip_end_base: u64,
     full_end_base: u64,
+    start_at_break: bool,
+    start_empty: bool,
+    end_at_break: bool,
+    end_empty: bool,
 }
 
 impl CopyBounds {
-    fn from_destination(destination: &CopyDestination) -> Self {
+    /// The bounds of `destination`, its margins trimmed by the packet's sequences: `before`, the
+    /// last one starting before the skip, if any, and `after`, the first one starting past it.
+    fn trimmed(
+        destination: &CopyDestination,
+        before: Option<&Range<u64>>,
+        after: Option<&Range<u64>>,
+    ) -> Self {
         let skip_start_base = destination.start_base;
         let skip_end_base = skip_start_base + destination.bases as u64;
+        let full_start_base = skip_start_base - destination.margin_before as u64;
+        let full_end_base = skip_end_base + destination.margin_after as u64;
+        // The start margin from the last break before the skip: the start of the sequence the
+        // skip cuts; with none (too short to be kept), the end of the one before, a break.
+        let (start_break, start_empty) = match before {
+            Some(sequence) if sequence.end == skip_start_base => (sequence.start, false),
+            Some(sequence) => (sequence.end, true),
+            None => (full_start_base, true),
+        };
+        // The end margin up to the first break after the skip: the end of the sequence starting
+        // at the skip; with none, the break just before the next one.
+        let (end_break, end_empty) = match after {
+            Some(sequence) if sequence.start == skip_end_base => (sequence.end, false),
+            Some(sequence) => (sequence.start - 1, true),
+            None => (full_end_base, true),
+        };
+        debug_assert!(
+            before.is_none_or(|sequence| sequence.end <= skip_start_base)
+                && after.is_none_or(|sequence| sequence.start >= skip_end_base),
+            "{destination:?}: a sequence inside its skip, {before:?} {after:?}"
+        );
         Self {
-            full_start_base: skip_start_base - destination.margin_before as u64,
+            full_start_base: full_start_base.max(start_break),
             skip_start_base,
             skip_end_base,
-            full_end_base: skip_end_base + destination.margin_after as u64,
+            full_end_base: full_end_base.min(end_break),
+            start_at_break: !start_empty && start_break > full_start_base,
+            start_empty: start_empty && destination.margin_before > 0,
+            end_at_break: !end_empty && end_break < full_end_base,
+            end_empty: end_empty && destination.margin_after > 0,
         }
     }
 }
@@ -203,7 +251,8 @@ const NO_OWNER_LANE: u8 = u8::MAX;
 pub struct PacketCopies {
     kmer_len: u64,
     copy_bounds: Vec<CopyBounds>,
-    /// One per copy: the edges of an empty margin, at its skip, until a lane finds them.
+    /// One per copy: the edges of an empty margin, at its full copy's ends (at the skip for a
+    /// margin of no base), until a lane finds them.
     copy_edges: Vec<CopyEdges>,
     /// Per copy, the lane that saw its start margin's superkmers and the one that saw its end
     /// margin's, [`NO_OWNER_LANE`] for none. Debug builds only: the lanes' placement keeps each
@@ -216,12 +265,15 @@ pub struct PacketCopies {
 }
 
 impl PacketCopies {
-    /// The packet's skipped copies `destinations`, in stream order, of `k`-mers, and its source
-    /// ranges `source_base_ranges`.
+    /// The packet's skipped copies `destinations`, in stream order, of `k`-mers, its source
+    /// ranges `source_base_ranges`, and its sequences `sequences`, in base coordinates, in stream
+    /// order: their gaps, bytes that are not ACGT, trim the copies' margins (see the module's
+    /// documentation).
     pub fn begin_packet(
         &mut self,
         destinations: &[CopyDestination],
         source_base_ranges: &[Range<u64>],
+        sequences: impl IntoIterator<Item = Range<u64>>,
         k: u64,
     ) {
         self.kmer_len = k;
@@ -229,13 +281,24 @@ impl PacketCopies {
         self.source_base_ranges
             .extend_from_slice(source_base_ranges);
         self.copy_bounds.clear();
-        self.copy_bounds
-            .extend(destinations.iter().map(CopyBounds::from_destination));
+        let mut sequences = sequences.into_iter().peekable();
+        let mut before = None;
+        for destination in destinations {
+            // The last sequence starting before the skip; then the next one, which starts past
+            // it, as no sequence is inside it.
+            while let Some(sequence) =
+                sequences.next_if(|sequence| sequence.start < destination.start_base)
+            {
+                before = Some(sequence);
+            }
+            let bounds = CopyBounds::trimmed(destination, before.as_ref(), sequences.peek());
+            self.copy_bounds.push(bounds);
+        }
         self.copy_edges.clear();
         (self.copy_edges).extend(
             self.copy_bounds
                 .iter()
-                .map(|copy| CopyEdges::new(copy.skip_start_base, copy.skip_end_base, false, false)),
+                .map(|copy| CopyEdges::new(copy.full_start_base, copy.full_end_base, false, false)),
         );
         #[cfg(debug_assertions)]
         {
@@ -265,14 +328,19 @@ impl PacketCopies {
         let _ = (copy_index, margin_side, lane);
     }
 
-    /// The edges, one per copy in order, moved out. Debug builds panic if a margin was seen by no
-    /// lane, so with no edge found.
+    /// The edges, one per copy in order, moved out. Debug builds panic if a margin that holds a
+    /// sequence was seen by no lane, so with no edge found.
     pub fn take_copy_edges(&mut self) -> Vec<CopyEdges> {
         #[cfg(debug_assertions)]
         for (copy, owners) in self.copy_bounds.iter().zip(&self.margin_owner_lanes) {
+            let start_seen = copy.full_start_base == copy.skip_start_base
+                || copy.start_empty
+                || owners[0] != NO_OWNER_LANE;
+            let end_seen = copy.full_end_base == copy.skip_end_base
+                || copy.end_empty
+                || owners[1] != NO_OWNER_LANE;
             debug_assert!(
-                (copy.full_start_base == copy.skip_start_base || owners[0] != NO_OWNER_LANE)
-                    && (copy.full_end_base == copy.skip_end_base || owners[1] != NO_OWNER_LANE),
+                start_seen && end_seen,
                 "{copy:?}: a margin with no superkmer"
             );
         }
@@ -384,7 +452,10 @@ impl LaneMarginWalk {
                 SuperkmerEndKind::Split => true,
                 // Decided by the window before its first, inside the copy past its first base.
                 SuperkmerEndKind::Cut => position > copy.full_start_base,
-                SuperkmerEndKind::Truncated => false,
+                // Only at the break the margin was trimmed at, inside the copy.
+                SuperkmerEndKind::Truncated => {
+                    copy.start_at_break && position == copy.full_start_base
+                }
             };
             if !boundary {
                 self.state = MarginState::InStartMargin(None);
@@ -434,7 +505,11 @@ impl LaneMarginWalk {
                 return self.keep_and_classify_by_source(copies, position, end);
             }
         };
-        let boundary = end <= copy.full_end_base && last != SuperkmerEndKind::Truncated;
+        let boundary = match last {
+            SuperkmerEndKind::Split | SuperkmerEndKind::Cut => end <= copy.full_end_base,
+            // Only at the break the margin was trimmed at, inside the copy.
+            SuperkmerEndKind::Truncated => copy.end_at_break && end == copy.full_end_base,
+        };
         let second_half = end - position == k
             && first == SuperkmerEndKind::Split
             && last != SuperkmerEndKind::Split;
