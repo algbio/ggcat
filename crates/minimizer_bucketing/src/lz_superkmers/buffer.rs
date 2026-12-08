@@ -10,7 +10,7 @@ use super::pairing::FinishedStreamFiles;
 use super::queue::block::{PacketQueueBlock, PacketQueueBlockBuilder};
 use super::queue::{PushedSuperkmer, SkippedCopy};
 use super::stream::CutPacket;
-use io::simd::CopyDestination;
+use io::simd::{CopyDestination, LZ_STREAM_MAX_BASES};
 use std::path::PathBuf;
 
 /// What a stream counting its skipped copies needs to filter its margins' superkmers: the
@@ -53,6 +53,12 @@ impl StreamQueue {
         assert_eq!(
             info.base_range.start, self.last_packet_end_base,
             "packet ranges that do not join up"
+        );
+        // Past it, the queue elements' positions would overflow into their flags.
+        assert!(
+            info.base_range.end < LZ_STREAM_MAX_BASES,
+            "stream {}: a counting stream past {LZ_STREAM_MAX_BASES} bases",
+            self.stream_id
         );
         self.last_packet_end_base = info.base_range.end;
         self.is_ended = info.stream_end;

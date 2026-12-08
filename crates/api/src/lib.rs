@@ -39,6 +39,9 @@ pub mod debug {
     use crate::utils::HashType;
     pub use config::KEEP_FILES as DEBUG_KEEP_FILES;
     pub use config::LZ_OFF as DEBUG_LZ_OFF;
+    pub use config::LZ_STREAM_SOFT_COPIES_OVERRIDE as DEBUG_LZ_STREAM_SOFT_COPIES;
+    pub use config::LZ_STREAM_SOFT_MIN_WINDOWS_OVERRIDE as DEBUG_LZ_STREAM_SOFT_MIN_WINDOWS;
+    pub use config::LZ_STREAM_SOFT_PARSED_BASES_OVERRIDE as DEBUG_LZ_STREAM_SOFT_PARSED_BASES;
     use parking_lot::Mutex;
     use querier::QuerierStartingStep;
     use std::sync::atomic::AtomicBool;

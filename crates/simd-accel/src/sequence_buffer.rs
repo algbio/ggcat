@@ -3,17 +3,102 @@
 
 use crate::compressed_read::SimdCompressedRead;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use utils::dna_sequence::{DnaSequence, DnaSequencesFileType};
 
+/// The bases a counting stream may span, its skipped bases and the bytes that are not ACGT
+/// included: its queue stores a position in 40 bits, and prunes in half-k-mer units, twice the
+/// positions.
+pub const LZ_STREAM_MAX_BASES: u64 = 1 << 39;
+
+/// The span at which the parser cuts a counting stream whatever its soft limits (see
+/// [`LzStreamLimits`]). Checked at every hand-over and every stop, so a stream goes past it by
+/// at most one skip, under 2^32 bases, and one buffer: the slack below keeps that well inside
+/// [`LZ_STREAM_MAX_BASES`].
+pub const LZ_STREAM_HARD_SPAN_BASES: u64 = 1 << 38;
+const _: () = assert!(LZ_STREAM_HARD_SPAN_BASES + (1 << 32) + (1 << 36) < LZ_STREAM_MAX_BASES);
+
+/// The next counting stream id, unique in the process.
+static NEXT_LZ_STREAM: AtomicU64 = AtomicU64::new(0);
+
+/// A new counting stream id, unique in the process: for a new decoder stream, or for a counting
+/// stream a cut starts.
+pub fn next_lz_stream_id() -> u64 {
+    NEXT_LZ_STREAM.fetch_add(1, Ordering::Relaxed)
+}
+
+/// When the parser cuts a counting stream, starting a new one in the same decoder stream: at the
+/// first hand-over or stop where its span reaches `hard_span_bases`, or the bases of its packets'
+/// sequences reach `soft_parsed_bases`, or their copies `soft_copies`, once it spans
+/// `soft_min_windows` times the stream's LZ window. `u64::MAX` is no limit.
+///
+/// A cut costs the copies after it whose sources lie before it, which reach back one window at
+/// most: about half a window's copies were lost at each cut measured. Spanning `soft_min_windows`
+/// windows, a counting stream loses about `1 / (2 soft_min_windows)` of its copies, however
+/// dense they are, which the soft limits alone do not bound.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LzStreamLimits {
+    pub hard_span_bases: u64,
+    pub soft_parsed_bases: u64,
+    pub soft_copies: u64,
+    pub soft_min_windows: u64,
+}
+
+impl LzStreamLimits {
+    /// The soft limits given, the hard one at [`LZ_STREAM_HARD_SPAN_BASES`].
+    pub const fn production(
+        soft_parsed_bases: u64,
+        soft_copies: u64,
+        soft_min_windows: u64,
+    ) -> Self {
+        Self {
+            hard_span_bases: LZ_STREAM_HARD_SPAN_BASES,
+            soft_parsed_bases,
+            soft_copies,
+            soft_min_windows,
+        }
+    }
+
+    /// No soft limit, the hard one at [`LZ_STREAM_HARD_SPAN_BASES`]: a soft limit set on it
+    /// applies at any span.
+    pub const fn hard_only() -> Self {
+        Self::production(u64::MAX, u64::MAX, 0)
+    }
+}
+
+/// Which limit a cut was taken for, see [`LzStreamLimits`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CutReason {
+    Soft,
+    Hard,
+}
+
+/// How a counting stream started by a cut follows the one before it, in the same decoder stream:
+/// see [`LzPacketInfo::cut`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StreamCut {
+    /// The counting stream it continues.
+    pub previous_stream: u64,
+    /// Its base 0, as a base of the decoder stream (the first counting stream's coordinates).
+    pub origin_base: u64,
+    pub reason: CutReason,
+}
+
 /// What a packet of a stream with LZ copies is: see [`SequenceBuffer::lz_packet`].
+///
+/// The stream is a counting stream: a decoder stream (one compressed stream, which can span
+/// many archive members) has one, or more when the parser cuts it to keep each within its limits
+/// (see [`LzStreamLimits`]). Each counting stream has its own base coordinates, from 0, its
+/// packets numbered from 0, and is counted on its own: a copy is skipped in it only if its
+/// source lies in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LzPacketInfo {
-    /// The stream, unique in the process.
+    /// The counting stream, unique in the process.
     pub stream: u64,
     /// The packet's index among the stream's, from 0, in stream order.
     pub packet: u64,
     /// The bases of the stream the packet is in charge of, in base coordinates: from the end of
-    /// the packet before it to its cut. The ranges of a stream's packets tile its bases.
+    /// the packet before it to its cut. The ranges of a stream's packets tile its bases, from 0.
     pub base_range: Range<u64>,
     /// Whether it is the stream's end marker: its last packet, with no sequence or record.
     pub stream_end: bool,
@@ -21,6 +106,9 @@ pub struct LzPacketInfo {
     /// a copy's source lies before its destination in bases: the largest its decoder declared
     /// so far.
     pub window: u64,
+    /// On the first packet of a counting stream a cut started: the one it continues, and where;
+    /// `None` on any other packet.
+    pub cut: Option<StreamCut>,
 }
 
 /// A copy the parser skipped: see [`SequenceBuffer::copy_destinations`].

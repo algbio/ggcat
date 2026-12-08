@@ -242,6 +242,8 @@ pub fn read_queue_file_packet(
             base_range: start..end,
             stream_end,
             window,
+            // Used only where the packet is cut, see `LzStreamRegistry::write_and_commit`.
+            cut: None,
         },
         queue_block,
     }

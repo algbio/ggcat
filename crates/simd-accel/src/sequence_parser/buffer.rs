@@ -8,14 +8,35 @@
 
 use super::*;
 use crate::copyback_tracker::sources::SourceRangeBuilder;
-use crate::sequence_buffer::LzPacketInfo;
+use crate::sequence_buffer::{
+    CutReason, LzPacketInfo, LzStreamLimits, StreamCut, next_lz_stream_id,
+};
 
 /// What the writer keeps to stamp the packets of a stream with LZ copies being counted: each
 /// buffer of a tracked input, handed over, gets its [`LzPacketInfo`] and the base coordinate of
 /// each of its sequences; the stream ends with a marker, see [`BufferWriter::send_stream_end`].
+///
+/// The stream stamped is a counting stream: past its limits ([`LzStreamLimits`]) the writer cuts
+/// it at a hand-over and the decoder stream goes on in a new one, see
+/// [`BufferWriter::complete_cut`].
 pub(super) struct PacketStamps {
-    /// The stream, unique in the process.
+    /// The counting stream, unique in the process: once a cut started a new one, the one its
+    /// first packet takes, see `awaiting_id`.
     stream: u64,
+    /// Whether a cut ended `stream` and the next counting stream has no id yet: its first stamp
+    /// takes one, so that one with no packet before the decoder stream ends is never made.
+    awaiting_id: bool,
+    /// On the first packet of a counting stream a cut started, what it carries.
+    next_cut: Option<StreamCut>,
+    /// The current counting stream's base 0, as a base of the decoder stream.
+    origin_base: u64,
+    /// When to cut, and the current counting stream's packets so far: the bases of their
+    /// sequences and their copies (its span is the front, see [`BufferWriter::cut_due`]).
+    limits: LzStreamLimits,
+    parsed_bases: u64,
+    copies: u64,
+    /// The cuts taken in the decoder stream, soft then hard.
+    pub(super) cuts: [u64; 2],
     /// The next packet's index among the stream's.
     next_packet: u64,
     /// Where the next packet's base range starts: the last hand-over's front.
@@ -35,10 +56,17 @@ pub(super) struct PacketStamps {
 
 impl PacketStamps {
     /// The stamps of the stream `stream`, from its first packet, its copies' margins `copy_margin`
-    /// bases.
-    pub(super) fn new(stream: u64, copy_margin: u64) -> Self {
+    /// bases, cut past `limits`.
+    pub(super) fn new(stream: u64, copy_margin: u64, limits: LzStreamLimits) -> Self {
         Self {
             stream,
+            awaiting_id: false,
+            next_cut: None,
+            origin_base: 0,
+            limits,
+            parsed_bases: 0,
+            copies: 0,
+            cuts: [0; 2],
             next_packet: 0,
             cut: 0,
             window: 0,
@@ -51,17 +79,77 @@ impl PacketStamps {
     /// The stamp of the stream's next packet, its base range from the last cut to the base
     /// `front`, where the next one's starts: the stream's end marker if `stream_end`.
     fn stamp(&mut self, front: u64, stream_end: bool) -> LzPacketInfo {
+        if self.awaiting_id {
+            self.stream = next_lz_stream_id();
+            self.awaiting_id = false;
+        }
         let info = LzPacketInfo {
             stream: self.stream,
             packet: self.next_packet,
             base_range: self.cut..front,
             stream_end,
             window: self.window,
+            cut: self.next_cut.take(),
         };
         self.next_packet += 1;
         self.cut = front;
         info
     }
+
+    /// Counts the packet `buffer` in the current counting stream, for its soft limits.
+    fn count_packet(&mut self, buffer: &SequenceBuffer) {
+        let bases: usize = buffer.sequences.iter().map(|seq| seq.bases_len).sum();
+        self.parsed_bases += bases as u64;
+        self.copies += buffer.copy_destinations.len() as u64;
+    }
+
+    /// Whether the current counting stream, spanning `span` bases, is to be cut, and for which
+    /// limit: a soft one only once it spans the windows [`LzStreamLimits::soft_min_windows`]
+    /// asks (bases taken for bytes: the window counts the newlines and headers too).
+    fn cut_due(&self, span: u64) -> Option<CutReason> {
+        let limits = &self.limits;
+        if span >= limits.hard_span_bases {
+            Some(CutReason::Hard)
+        } else if (self.parsed_bases >= limits.soft_parsed_bases
+            || self.copies >= limits.soft_copies)
+            && span >= limits.soft_min_windows.saturating_mul(self.window)
+        {
+            Some(CutReason::Soft)
+        } else {
+            None
+        }
+    }
+
+    /// The current counting stream ends, cut for `reason`, the next one's base 0 at its base
+    /// `origin`: the stamps start the next one, its id taken at its first stamp.
+    fn restart(&mut self, reason: CutReason, origin: u64) {
+        self.origin_base += origin;
+        self.next_cut = Some(StreamCut {
+            previous_stream: self.stream,
+            origin_base: self.origin_base,
+            reason,
+        });
+        self.awaiting_id = true;
+        self.next_packet = 0;
+        self.cut = 0;
+        self.parsed_bases = 0;
+        self.copies = 0;
+        self.no_cut_before = self.no_cut_before.saturating_sub(origin);
+        self.cuts[reason as usize] += 1;
+    }
+}
+
+/// What a cut leaves for the tracker, applied before the parser next tells it of a base or asks
+/// it for a skip (see [`SequenceParser::sync_tracker`]): the old counting stream's front and the
+/// new one's base 0 there, both in the old one's coordinates, and the first stream offset a copy
+/// of the new one may take its source from.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrackerRestart {
+    pub(crate) origin: u64,
+    pub(crate) front: u64,
+    pub(crate) floor_offset: u64,
+    /// Which cut of the decoder stream it is, from 1: see [`CopyStops::restart_generation`].
+    pub(crate) generation: u64,
 }
 
 /// The buffers a [`SequenceParser`] fills, with the current record's bookkeeping.
@@ -139,6 +227,17 @@ pub(super) struct BufferWriter {
     /// Whether the input being parsed is tracked, its buffers stamped: set by
     /// [`SequenceParser::parse_data_tracked`], cleared at each [`Self::restart`].
     pub(super) tracked_input: bool,
+    /// Whether the hand-overs give no cut: around the one at a stop whose skip is prepared, which
+    /// belongs to the counting stream it was prepared in.
+    pub(super) cuts_blocked: bool,
+    /// A cut [`Self::give_buffer`] found due, for the hand-over to complete once its own
+    /// bookkeeping is done (see [`Self::complete_cut`]): its reason, the new counting stream's
+    /// base 0, and the source floor's stream offset.
+    pending_cut: Option<(CutReason, u64, u64)>,
+    /// What the last cut leaves for the tracker, until the parser gives it.
+    pub(super) pending_tracker_restart: Option<TrackerRestart>,
+    /// The cuts taken since [`SequenceParser::start_stream`].
+    pub(super) restart_generation: u64,
 }
 
 impl BufferWriter {
@@ -179,6 +278,10 @@ impl BufferWriter {
             record_stream_base: 0,
             packets: None,
             tracked_input: false,
+            cuts_blocked: false,
+            pending_cut: None,
+            pending_tracker_restart: None,
+            restart_generation: 0,
         }
     }
 
@@ -397,6 +500,8 @@ impl BufferWriter {
             self.buffer.clear();
         } else {
             self.give_buffer(exchange_buffer);
+            // The record handed over ended, or had no bases: none goes on past the cut.
+            self.complete_cut(false, exchange_buffer);
         }
     }
 
@@ -471,9 +576,160 @@ impl BufferWriter {
             self.buffer.holds_nothing(),
             "a stream ending with a packet unsent"
         );
+        if packets.awaiting_id {
+            // A cut ended the last counting stream, and the next one has no packet: none is made.
+            return;
+        }
         self.buffer.clear();
         self.buffer.lz = Some(packets.stamp(self.front_base, true));
         self.give_buffer(exchange_buffer);
+    }
+
+    /// The cuts taken in the decoder stream so far, soft then hard: none without stamps.
+    pub(super) fn cuts(&self) -> [u64; 2] {
+        self.packets.as_ref().map_or([0; 2], |packets| packets.cuts)
+    }
+
+    /// Whether the counting stream is to be cut at a stop, and for which limit: past a limit, and
+    /// not inside a skip's region.
+    pub(super) fn stop_cut_due(&self) -> Option<CutReason> {
+        let packets = self.packets.as_ref()?;
+        if !self.tracked_input || self.front_base < packets.no_cut_before {
+            return None;
+        }
+        packets.cut_due(self.front_base)
+    }
+
+    /// Cuts the counting stream at a stop, for `reason`, no skip prepared: the buffer handed over
+    /// as at a stop (`shifted` as there), the cut taken at that hand-over; if nothing was handed
+    /// over and the buffer holds no sequence, the cut is taken with no packet (see
+    /// [`Self::cut_without_packet`]); a record that could not be split (no copyback) leaves the
+    /// cut to a later stop or hand-over.
+    #[cold]
+    pub(super) fn cut_at_stop(
+        &mut self,
+        reason: CutReason,
+        shifted: bool,
+        exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
+    ) {
+        let generation = self.restart_generation;
+        self.hand_over_at_stop(shifted, exchange_buffer);
+        if self.restart_generation == generation && self.buffer.holds_nothing() {
+            self.cut_without_packet(reason, exchange_buffer);
+        }
+    }
+
+    /// Cuts the counting stream for `reason` with no packet handed over: the buffer holds none of
+    /// its sequences, at most the current record's bases, which go to the next counting stream,
+    /// its base 0 at their first (or at the front with none).
+    fn cut_without_packet(
+        &mut self,
+        reason: CutReason,
+        exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
+    ) {
+        debug_assert!(self.buffer.holds_nothing(), "a cut with a packet unsent");
+        let front = self.front_base;
+        let record_continues = self.record_bases > 0;
+        let origin = if record_continues {
+            self.record_stream_base
+        } else {
+            front
+        };
+        let packets = self.packets.as_mut().expect("a cut with no stamps");
+        // The ranges before the next counting stream's bases go; those over them stay for its
+        // first packet, as for bases a split carries.
+        let mut dropped = Vec::new();
+        (packets.source_range_builder).emit_packet_ranges(front, origin, &mut dropped);
+        let floor_offset = packets.source_range_builder.swept_offset();
+        self.cut_counting_stream(
+            reason,
+            origin,
+            floor_offset,
+            record_continues,
+            exchange_buffer,
+        );
+    }
+
+    /// Completes the cut the last [`Self::give_buffer`] found due, if any, once the hand-over's
+    /// bookkeeping is done: `record_continues` if the current record goes on in the next buffer
+    /// (a split), its bases there from the cut's origin on.
+    #[inline(always)]
+    fn complete_cut(
+        &mut self,
+        record_continues: bool,
+        exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
+    ) {
+        if let Some((reason, origin, floor_offset)) = self.pending_cut.take() {
+            self.cut_counting_stream(
+                reason,
+                origin,
+                floor_offset,
+                record_continues,
+                exchange_buffer,
+            );
+        }
+    }
+
+    /// Ends the counting stream, cut for `reason`, and starts the next one in the same decoder
+    /// stream, its base 0 at the base `origin`, its copies' sources at stream offset
+    /// `floor_offset` or later: the old one's end marker goes to `exchange_buffer` on the spare
+    /// buffer, so that the buffer being filled, which may hold a split record's carried bases,
+    /// stays; the writer's bases and the source ranges' are rebased to `origin`; the stamps start
+    /// the next counting stream; and what the tracker needs waits for the parser to give it (see
+    /// [`TrackerRestart`]). The decoder's state (the window, stream offsets, the copies) goes on.
+    #[cold]
+    fn cut_counting_stream(
+        &mut self,
+        reason: CutReason,
+        origin: u64,
+        floor_offset: u64,
+        record_continues: bool,
+        exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
+    ) {
+        let front = self.front_base;
+        assert!(
+            origin <= front,
+            "a cut's origin {origin} past its front {front}"
+        );
+        let (room_bases, room_ident) = self.buffer_room();
+        let format = self.buffer.format;
+        let packets = self.packets.as_mut().expect("a cut with no stamps");
+
+        let mut marker = std::mem::take(&mut self.next_buffer);
+        debug_assert!(
+            marker.holds_nothing() && marker.bases.is_empty(),
+            "a cut with the spare buffer in use"
+        );
+        marker.clear();
+        marker.lz = Some(packets.stamp(front, true));
+        let mut returned = exchange_buffer(marker);
+        returned.prepare(format, room_bases, room_ident);
+        self.next_buffer = returned;
+
+        self.front_base = front - origin;
+        self.record_stream_base = match record_continues {
+            true => (self.record_stream_base.checked_sub(origin))
+                .expect("a record's carried bases before the cut's origin"),
+            false => 0,
+        };
+        (packets.source_range_builder).rebase(origin, front);
+        packets.restart(reason, origin);
+        self.restart_generation += 1;
+        self.pending_tracker_restart = Some(TrackerRestart {
+            origin,
+            front,
+            floor_offset,
+            generation: self.restart_generation,
+        });
+        if cfg!(debug_assertions) {
+            let new_front = self.front_base;
+            debug_assert!(
+                !record_continues || self.record_stream_base <= new_front,
+                "a record's carried bases past the front after a cut"
+            );
+            debug_assert!(packets.no_cut_before <= new_front);
+            packets.source_range_builder.debug_check_rebased(new_front);
+        }
     }
 
     /// Gives the buffer to `exchange_buffer`, the next buffer taking its place, and keeps the one
@@ -503,6 +759,18 @@ impl BufferWriter {
                 let margin = packets.copy_margin;
                 self.buffer
                     .compute_lane_starts(self.packet_lane_count, margin);
+            }
+            // Past a limit, the counting stream is cut right after this packet, its next one's
+            // base 0 at the first base the next packet can repeat: completed by the hand-over
+            // (see `complete_cut`). Not inside a skip's region, nor at a stop whose skip is
+            // prepared already.
+            packets.count_packet(&self.buffer);
+            if !self.cuts_blocked
+                && self.front_base >= packets.no_cut_before
+                && let Some(reason) = packets.cut_due(self.front_base)
+            {
+                let floor_offset = packets.source_range_builder.swept_offset();
+                self.pending_cut = Some((reason, carry_from, floor_offset));
             }
         }
         let next = std::mem::take(&mut self.next_buffer);
@@ -573,6 +841,9 @@ impl BufferWriter {
         if shifted {
             self.start_shifting();
         }
+        // The record goes on in the next buffer, its carried bases the next counting stream's
+        // first ones.
+        self.complete_cut(true, exchange_buffer);
     }
 
     /// Appends to the sequence the bases of bytes `from..to` of a block, from its masks'

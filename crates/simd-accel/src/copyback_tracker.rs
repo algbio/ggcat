@@ -4,7 +4,7 @@
 //! part's start, where [`CopybackTracker::replay_skip`] skips it.
 
 use crate::sequence_buffer::CopyDestination;
-use crate::sequence_parser::{CopyStops, Skip, StopLine};
+use crate::sequence_parser::{CopyStops, Skip, StopLine, TrackerRestart};
 use line_markings::LineMarkings;
 use lz_copyback::Copyback;
 use sources::SourceEventRecorder;
@@ -36,6 +36,9 @@ pub struct CopybackTracker {
     lines: LineMarkings,
     /// The skip prepared at the last copy's destination, until the parser reaches its start.
     pending: Option<PendingSkip>,
+    /// With `pending`, if the source floor trimmed its copy: the destination bytes left to skip
+    /// from the trim, which [`CopyStops::cancel_skip`] counts as parsed.
+    pending_trimmed_rest: Option<u64>,
     /// The stream offset the file being read ends at: a skip ends there at the latest.
     file_end: u64,
     /// How many bases a skip leaves to parse at each end of its copy, for the k-mers over its
@@ -48,6 +51,25 @@ pub struct CopybackTracker {
     /// Counting, where the sources of the copies taken out start and end, see
     /// [`SourceEventRecorder`].
     source_recorder: SourceEventRecorder,
+    /// The first stream offset a skipped copy's source may start at: where the counting stream
+    /// being stamped starts its sources, after a cut (see [`CopyStops::restart_counting_stream`]);
+    /// 0 in a decoder stream not cut yet.
+    source_floor_offset: u64,
+    /// The cuts of the decoder stream applied, see [`CopyStops::restart_generation`].
+    restart_generation: u64,
+    /// The copies the source floor changed in the decoder stream, see [`FloorStats`].
+    floor_stats: FloorStats,
+}
+
+/// What the source floor of the cuts took from the copies of a decoder stream: the copies not
+/// skipped, as their source lies before it, or a trimmed one's front is too long for a packet
+/// (see `CopyStops::cancel_skip`); those trimmed at their front; and the bytes of their
+/// destinations parsed instead of skipped.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FloorStats {
+    pub copies_not_skipped: u64,
+    pub copies_trimmed: u64,
+    pub bytes_parsed: u64,
 }
 
 impl CopybackTracker {
@@ -57,25 +79,40 @@ impl CopybackTracker {
             next_copy: 0,
             lines: LineMarkings::new(),
             pending: None,
+            pending_trimmed_rest: None,
             file_end: u64::MAX,
             margin: 0,
             counting: false,
             source_recorder: SourceEventRecorder::new(),
+            source_floor_offset: 0,
+            restart_generation: 0,
+            floor_stats: FloorStats::default(),
         }
     }
 
-    /// A new stream starts, each skip leaving `margin` bases to parse at each end of its copy,
-    /// its copies `counting` or not: the copies and lines of the stream before are forgotten, as
-    /// the new stream's decoder has a queue of its own.
+    /// A new decoder stream starts, each skip leaving `margin` bases to parse at each end of its
+    /// copy, its copies `counting` or not: the copies and lines of the stream before are
+    /// forgotten, as the new stream's decoder has a queue of its own. The counting streams cuts
+    /// start inside it go on with the same copies and lines, see
+    /// [`CopyStops::restart_counting_stream`].
     pub fn start_stream(&mut self, margin: u32, counting: bool) {
         self.copies.clear();
         self.next_copy = 0;
         self.lines.clear();
         self.pending = None;
+        self.pending_trimmed_rest = None;
         self.file_end = u64::MAX;
         self.margin = margin as u64;
         self.counting = counting;
         self.source_recorder.clear();
+        self.source_floor_offset = 0;
+        self.restart_generation = 0;
+        self.floor_stats = FloorStats::default();
+    }
+
+    /// What the source floor of the cuts took from the decoder stream's copies so far.
+    pub fn floor_stats(&self) -> FloorStats {
+        self.floor_stats
     }
 
     /// The stream's LZ window is at least `window` bytes, as its decoder declared it: at the
@@ -167,6 +204,17 @@ impl CopyStops for CopybackTracker {
         self.pending.is_some()
     }
 
+    fn cancel_skip(&mut self) {
+        debug_assert!(self.pending.is_some(), "no skip to cancel");
+        self.pending = None;
+        if let Some(rest) = self.pending_trimmed_rest.take() {
+            let floored = &mut self.floor_stats;
+            floored.copies_trimmed -= 1;
+            floored.copies_not_skipped += 1;
+            floored.bytes_parsed += rest;
+        }
+    }
+
     /// Prepares the skip of the next copy, the parser stopped at its destination (or past it, at
     /// stream offset `position`) in a line `stop`; the copies passed whole are dropped, and the
     /// one stopped at is passed, as the parser does not stop there again: the part of the copy
@@ -190,7 +238,20 @@ impl CopyStops for CopybackTracker {
         );
         // Not past the file's end: what follows there is not the file's.
         let copy_end = (copy.destination + copy.len as u64).min(self.file_end);
-        let start = copy.destination.max(position);
+        let unfloored_start = copy.destination.max(position);
+        // Not from a source before the counting stream's floor: those bases are another's.
+        let start = unfloored_start.max(self.source_floor_offset + offset);
+        let trimmed_start = start;
+        if start > unfloored_start {
+            let floored = &mut self.floor_stats;
+            if start >= copy_end {
+                floored.copies_not_skipped += 1;
+                floored.bytes_parsed += copy_end.saturating_sub(unfloored_start);
+            } else {
+                floored.copies_trimmed += 1;
+                floored.bytes_parsed += start - unfloored_start;
+            }
+        }
         if start >= copy_end {
             return None;
         }
@@ -211,6 +272,8 @@ impl CopyStops for CopybackTracker {
             margin_before: margin_u32(margin_before),
             margin_after: margin_u32(margin_after),
         });
+        self.pending_trimmed_rest =
+            (trimmed_start > unfloored_start).then(|| copy_end - trimmed_start);
         Some(start + offset - position)
     }
 
@@ -229,6 +292,7 @@ impl CopyStops for CopybackTracker {
         destinations: Option<&mut Vec<CopyDestination>>,
     ) -> Skip {
         let pending = self.pending.take().expect("a skip to replay");
+        self.pending_trimmed_rest = None;
         debug_assert_eq!(
             pending.start, position,
             "a skip replayed away from its start"
@@ -271,6 +335,23 @@ impl CopyStops for CopybackTracker {
     #[inline(always)]
     fn on_sequence_line_end(&mut self, newline: u64, bases: u64) {
         self.lines.end_line(newline, bases);
+    }
+
+    /// A cut started a new counting stream: the lines are forgotten but the one the parser is
+    /// in, which goes on from the cut's front in the new base coordinates, and no skip takes its
+    /// source before the floor. The copies, the window and the file's end stay: they are the
+    /// decoder's.
+    #[cold]
+    fn restart_counting_stream(&mut self, restart: &TrackerRestart) {
+        debug_assert!(self.pending.is_none(), "a cut with a skip prepared");
+        debug_assert!(restart.floor_offset >= self.source_floor_offset);
+        self.lines.restart_at(restart.origin, restart.front);
+        self.source_floor_offset = restart.floor_offset;
+        self.restart_generation = restart.generation;
+    }
+
+    fn restart_generation(&self) -> u64 {
+        self.restart_generation
     }
 }
 

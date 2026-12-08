@@ -120,6 +120,17 @@ impl LzStreamRegistry {
         superkmer_records: impl Iterator<Item = &'a [u8]> + Clone,
     ) {
         let (id, number) = (packet.packet_info.stream, packet.packet_info.packet);
+        if ggcat_logging::STATS
+            && let Some(cut) = &packet.packet_info.cut
+        {
+            // Its first packet: which counting stream of its decoder stream it continues.
+            ggcat_logging::info!(
+                "LZ stream {id} continues {} at base {} ({:?} limit)",
+                cut.previous_stream,
+                cut.origin_base,
+                cut.reason
+            );
+        }
         let stream = self.get_stream_or_insert(id);
         if packet.queue_block.superkmer_count() > 0 {
             stream.superkmer_file.write_packet_block(

@@ -30,6 +30,7 @@ fn read(block: &(PathBuf, Option<u32>)) -> (Vec<(String, SequenceInfo)>, Vec<(us
         copybacks_min_len: 0,
         copy_margin: 0,
         packet_lane_count: 0,
+        lz_stream_limits: crate::simd::LzStreamLimits::hard_only(),
     };
     let (mut files, mut buffers) = (Vec::new(), Vec::new());
     FileSequencesStream::new().read_block(

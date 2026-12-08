@@ -107,6 +107,7 @@ impl SequenceParser {
                             ParserState::FastaSequence | ParserState::FastaWrapped => {
                                 let continues = self.stops.record_has_line;
                                 self.stops.record_has_line = true;
+                                self.sync_tracker(tracker);
                                 (tracker).on_sequence_line_start(
                                     line_start,
                                     self.writer.front_base,
@@ -135,6 +136,7 @@ impl SequenceParser {
                             Some(line_end) => {
                                 if T::TRACKS {
                                     let newline = block_offset + line_end as u64;
+                                    self.sync_tracker(tracker);
                                     tracker.on_sequence_line_end(newline, self.writer.front_base);
                                     self.writer.on_sequence_line_end(newline);
                                 }
@@ -154,6 +156,7 @@ impl SequenceParser {
                         Some(line_end) => {
                             if T::TRACKS {
                                 let newline = block_offset + line_end as u64;
+                                self.sync_tracker(tracker);
                                 tracker.on_sequence_line_end(newline, self.writer.front_base);
                                 self.writer.on_sequence_line_end(newline);
                             }

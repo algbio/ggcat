@@ -7,19 +7,35 @@ use crate::binary_reader::{
 
 use simd_accel::copyback_tracker::CopybackTracker;
 use simd_accel::masks::MaskKernel;
+use simd_accel::sequence_buffer::next_lz_stream_id;
 use simd_accel::sequence_parser::BLOCK_SIZE;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use utils::dna_sequence::DnaSequencesFileType;
 
-/// The id of the next stream with LZ copies any reader starts, unique in the process: see
-/// [`SequenceBuffer::lz_packet`].
-static NEXT_LZ_STREAM: AtomicU64 = AtomicU64::new(0);
+/// Logs, with the statistics on, how the cuts of the decoder stream `parser` and `tracker` are
+/// in (see [`LzStreamLimits`]) went: before its end marker.
+fn log_lz_stream_cuts(parser: &SequenceParser, tracker: &CopybackTracker) {
+    if !ggcat_logging::STATS {
+        return;
+    }
+    let [soft, hard] = parser.lz_stream_cuts();
+    if soft + hard > 0 {
+        let floor = tracker.floor_stats();
+        ggcat_logging::info!(
+            "LZ decoder stream cut {soft} times (soft) and {hard} (hard): {} copies not \
+             skipped, {} trimmed, {} destination bytes parsed instead",
+            floor.copies_not_skipped,
+            floor.copies_trimmed,
+            floor.bytes_parsed
+        );
+    }
+}
 
 /// What the reader hands out, from `simd-accel`: its sequences turn into io's `CompressedRead`
 /// with `.into()`.
 pub use simd_accel::sequence_buffer::{
-    CopyDestination, LzPacketInfo, SequenceBuffer, SequenceDescription,
+    CopyDestination, CutReason, LZ_STREAM_MAX_BASES, LzPacketInfo, LzStreamLimits, SequenceBuffer,
+    SequenceDescription, StreamCut,
 };
 /// How each source's parser is set up; also the parser's own defaults.
 pub use simd_accel::sequence_parser::{
@@ -150,10 +166,10 @@ impl SimdSequencesReader {
         // Whether the file being read is a sequence file the parser reads, not one skipped.
         let mut parsing = false;
         // Whether it is a FASTA file with copybacks, whose copies are followed, and whose
-        // buffers are the packets of its stream.
+        // buffers are the packets of its counting streams.
         let mut tracking = false;
-        // A tracked file always comes after a stream's start (`OffsetBase::New`), which starts
-        // the tracker's.
+        // A tracked file always comes after a decoder stream's start (`OffsetBase::New`), which
+        // starts the tracker's; the parser cuts it into counting streams past their limits.
         let tracker = &mut self.tracker;
 
         let result = self.reader.read_file(source, |event| match event {
@@ -165,19 +181,24 @@ impl SimdSequencesReader {
                 // The previous file is finished before the next one starts, a tracked one's lines
                 // too.
                 if tracking {
-                    tracker.end_file(parser.stream_bases());
+                    parser.end_tracked_file(tracker);
                     parser.finish(&mut func);
                 } else if parsing {
                     parser.finish(&mut func);
                 }
                 if let OffsetBase::New { window } = base {
                     // The stream ends: its marker, before the next file's information.
+                    log_lz_stream_cuts(&parser, tracker);
                     parser.send_stream_end(&mut func);
-                    let stream = NEXT_LZ_STREAM.fetch_add(1, Ordering::Relaxed);
+                    let stream = next_lz_stream_id();
                     // Counted, its packets are stamped.
                     let counted = settings.lz_mode == LzMode::SkipAndCount;
                     tracker.start_stream(settings.copy_margin, counted);
-                    parser.start_stream(settings.copy_margin, counted.then_some(stream));
+                    parser.start_stream(
+                        settings.copy_margin,
+                        counted.then_some(stream),
+                        settings.lz_stream_limits,
+                    );
                     tracker.set_lz_window(window);
                     parser.set_lz_window(window);
 
@@ -233,12 +254,13 @@ impl SimdSequencesReader {
             }
         });
         if tracking {
-            tracker.end_file(parser.stream_bases());
+            parser.end_tracked_file(tracker);
             parser.finish(&mut func);
         } else if parsing {
             parser.finish(&mut func);
         }
         // Whether the read failed or not: the stream's marker, with what it handed over.
+        log_lz_stream_cuts(&parser, tracker);
         parser.send_stream_end(&mut func);
         if let Err(error) = result {
             ggcat_logging::error!(

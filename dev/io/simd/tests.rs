@@ -16,6 +16,7 @@ fn settings(lz_mode: LzMode) -> ParserSettings {
         copybacks_min_len: 16,
         copy_margin: lz_mode.copy_margin(31, 15),
         packet_lane_count: 0,
+        lz_stream_limits: crate::simd::LzStreamLimits::hard_only(),
     }
 }
 
@@ -573,5 +574,341 @@ fn counted_streams_come_in_packets_with_exact_copy_records() {
         sources_covered > 0 && sources_covered < sources_bases,
         "source ranges over {sources_covered} of {sources_bases} bases"
     );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// The counting streams of one decoder stream, after cuts: each one's packets, in order, its
+/// base 0 as a base of the decoder stream, and the floor its copies' sources start at or past,
+/// in its own coordinates (0 for the first).
+struct CountingStream<'a> {
+    packets: Vec<&'a Packet>,
+    origin: u64,
+    floor: u64,
+    cut: Option<StreamCut>,
+}
+
+/// The stamped packets of an input, grouped by decoder stream, each into its counting streams,
+/// in order: a packet numbered 0 with no cut starts a decoder stream, one with a cut a counting
+/// stream continuing the one it names.
+fn decoder_streams(packets: &[Packet]) -> Vec<Vec<CountingStream<'_>>> {
+    let mut decoders: Vec<Vec<CountingStream>> = Vec::new();
+    let mut ids: Vec<u64> = Vec::new();
+    for packet in packets {
+        let Some(lz) = &packet.lz else { continue };
+        if lz.packet == 0 {
+            let (origin, floor) = match &lz.cut {
+                None => {
+                    decoders.push(Vec::new());
+                    (0, 0)
+                }
+                Some(cut) => {
+                    let decoder = decoders.last().expect("a cut before any stream");
+                    let previous = decoder.last().unwrap();
+                    assert_eq!(
+                        *ids.last().unwrap(),
+                        cut.previous_stream,
+                        "{lz:?}: the chain"
+                    );
+                    let front = previous.origin
+                        + previous
+                            .packets
+                            .last()
+                            .unwrap()
+                            .lz
+                            .as_ref()
+                            .unwrap()
+                            .base_range
+                            .end;
+                    (cut.origin_base, front - cut.origin_base)
+                }
+            };
+            decoders.last_mut().unwrap().push(CountingStream {
+                packets: Vec::new(),
+                origin,
+                floor,
+                cut: lz.cut,
+            });
+            ids.push(lz.stream);
+        } else {
+            assert!(lz.cut.is_none(), "{lz:?}: a cut on a packet past the first");
+            assert_eq!(
+                *ids.last().unwrap(),
+                lz.stream,
+                "{lz:?}: streams interleaved"
+            );
+        }
+        decoders
+            .last_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()
+            .packets
+            .push(packet);
+    }
+    decoders
+}
+
+/// The inputs of [`counted_streams_come_in_packets_with_exact_copy_records`], fewer: each with the
+/// base strings of its decoder streams.
+fn cut_inputs() -> Vec<(&'static str, Vec<u8>, Vec<Vec<u8>>)> {
+    let (a, c) = (genomes(1, 6, 20_000), genomes(2, 4, 30_000));
+    let b = reads(&genomes(3, 3, 20_000));
+    let e = repeated_records(5, 60, 3_000);
+    vec![
+        ("a.fa.xz", xz(&a), vec![base_string(&a)]),
+        ("e.fa.xz", xz(&e), vec![base_string(&e)]),
+        (
+            "abce.tar.xz",
+            xz(&tar(&[
+                ("a.fa", &a),
+                ("b.fq", &b),
+                ("c.fa", &c),
+                ("e.fa", &e),
+            ])),
+            vec![[base_string(&a), base_string(&c), base_string(&e)].concat()],
+        ),
+        (
+            "two.tar",
+            tar(&[
+                ("c.fa.xz", &xz(&c)),
+                ("b.fq.xz", &xz(&b)),
+                ("e.fa.xz", &xz(&e)),
+            ]),
+            vec![base_string(&c), base_string(&e)],
+        ),
+    ]
+}
+
+/// Decoder streams cut into counting streams by each limit: each counting stream's packets pass
+/// [`check_stream`] and [`check_sources`] over its own bases, from its base 0; no skipped copy
+/// takes its full source from before its floor (the front where it was cut); a counting stream
+/// holds packets besides its marker; a hard limit bounds each one's span up to one skip and one
+/// buffer; and all the 31-mers are those of a read with LZ off.
+#[test]
+fn cut_counting_streams_keep_their_kmers_and_their_sources() {
+    let directory = directory("cuts");
+    let limits = [
+        (
+            "parsed bases",
+            LzStreamLimits {
+                soft_parsed_bases: 5_000,
+                ..LzStreamLimits::hard_only()
+            },
+        ),
+        (
+            "copies",
+            LzStreamLimits {
+                soft_copies: 40,
+                ..LzStreamLimits::hard_only()
+            },
+        ),
+        (
+            "span",
+            LzStreamLimits {
+                hard_span_bases: 50_000,
+                ..LzStreamLimits::hard_only()
+            },
+        ),
+        // A few windows' worth: copies across the cuts are trimmed, not only parsed.
+        (
+            "wide",
+            LzStreamLimits {
+                soft_parsed_bases: 60_000,
+                ..LzStreamLimits::hard_only()
+            },
+        ),
+        // The copies limit, guarded by a window's span: the inputs are shorter than their
+        // window, so no soft cut.
+        (
+            "guarded",
+            LzStreamLimits {
+                soft_copies: 40,
+                soft_min_windows: 1,
+                ..LzStreamLimits::hard_only()
+            },
+        ),
+    ];
+    let margin = split_settings(LzMode::SkipAndCount).copy_margin as usize;
+    let (mut cuts, mut hard_cuts, mut carried, mut destinations) = (0, 0, 0, 0);
+    let mut guarded_soft_cuts = 0;
+    for (name, encoded, texts) in cut_inputs() {
+        let path = directory.join(name);
+        std::fs::write(&path, encoded).unwrap();
+        let plain = packets(
+            &mut SimdSequencesReader::new(),
+            &path,
+            &split_settings(LzMode::Off),
+        );
+        for (limit_name, limits) in limits {
+            let at = format!("{name}, {limit_name}");
+            let settings = ParserSettings {
+                lz_stream_limits: limits,
+                ..split_settings(LzMode::SkipAndCount)
+            };
+            let mut reader = SimdSequencesReader::with_copybacks(copybacks());
+            let tracked = packets(&mut reader, &path, &settings);
+            let decoders = decoder_streams(&tracked);
+            assert_eq!(decoders.len(), texts.len(), "{at}: the decoder streams");
+            for (decoder, text) in decoders.iter().zip(&texts) {
+                for (index, stream) in decoder.iter().enumerate() {
+                    let at = format!("{at}, counting stream {index} {:?}", stream.cut);
+                    assert!(stream.packets.len() > 1, "{at}: only a marker");
+                    let marker = stream.packets.last().unwrap().lz.as_ref().unwrap();
+                    let end = stream.origin + marker.base_range.end;
+                    let own_text = &text[stream.origin as usize..end as usize];
+                    let (records, _) = check_stream(&stream.packets, own_text, margin, &at);
+                    check_sources(&stream.packets, &at);
+                    destinations += records;
+                    let mut longest_skip = 0;
+                    for packet in &stream.packets {
+                        for copy in &packet.destinations {
+                            let source = copy.source_start_base - copy.margin_before as u64;
+                            assert!(source >= stream.floor, "{at}: {copy:?} before the floor");
+                            longest_skip = longest_skip.max(copy.bases as u64);
+                        }
+                    }
+                    if index + 1 < decoder.len() {
+                        let span = marker.base_range.end;
+                        if decoder[index + 1].cut.unwrap().reason == CutReason::Soft {
+                            let guard = limits.soft_min_windows * marker.window;
+                            assert!(span >= guard, "{at}: a soft cut at {span}, before {guard}");
+                            guarded_soft_cuts += (limits.soft_min_windows > 0) as usize;
+                        }
+                        let bound = limits.hard_span_bases + 4 * 4096 * 2 + 2 * longest_skip;
+                        assert!(span < bound, "{at}: spans {span}");
+                    }
+                    if let Some(cut) = stream.cut {
+                        cuts += 1;
+                        hard_cuts += (cut.reason == CutReason::Hard) as usize;
+                        let first = stream.packets[0].sequences.first();
+                        carried +=
+                            first.is_some_and(|(start, _)| start.unwrap() < stream.floor) as usize;
+                    }
+                }
+                assert_eq!(
+                    decoder
+                        .last()
+                        .unwrap()
+                        .packets
+                        .last()
+                        .unwrap()
+                        .lz
+                        .as_ref()
+                        .unwrap()
+                        .stream_end,
+                    true
+                );
+            }
+            let kmers = |packets: &[Packet]| -> HashSet<Vec<u8>> {
+                (packets.iter())
+                    .flat_map(|packet| &packet.sequences)
+                    .flat_map(|(_, codes)| codes.windows(31).map(<[u8]>::to_vec))
+                    .collect()
+            };
+            assert!(kmers(&tracked) == kmers(&plain), "{at}: the 31-mers differ");
+        }
+    }
+    assert!(cuts > 30, "{cuts} cuts");
+    assert!(hard_cuts > 5, "{hard_cuts} hard cuts");
+    assert_eq!(guarded_soft_cuts, 0, "soft cuts within a window");
+    assert!(
+        carried > 5,
+        "{carried} cuts with a split record's bases carried"
+    );
+    assert!(destinations > 1000, "{destinations} copies skipped");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A copy whose source the floor of a cut splits far from its start: its front, parsed, longer
+/// than a buffer takes, so that its skip's region could not be kept in one packet. The skip is
+/// cancelled and the copy parsed whole, no copy record in it (kept, its region would be handed
+/// over inside, as debug builds assert); the packets pass [`check_stream`] and
+/// [`check_sources`], and the 31-mers are those with LZ off.
+#[test]
+fn a_copy_trimmed_by_the_floor_past_a_buffer_is_parsed_whole() {
+    let directory = directory("long-trim");
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut random_bases = |len: usize| -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                b"ACGT"[(state % 4) as usize]
+            })
+            .collect()
+    };
+    // 40,000 bases, 2,000 new ones, then the first record again (a copy 42,000 bases back): the
+    // cut at 30,000 parsed bases falls inside the first record, the source of the third, about
+    // 32,000 bases from its start: 8,000 bytes of a 4,096-byte buffer. Then 2,000 new bases,
+    // copied twice right after: skipped, their sources past the floor.
+    let (long, short, last) = (
+        random_bases(40_000),
+        random_bases(2_000),
+        random_bases(2_000),
+    );
+    let mut fasta = Vec::new();
+    for (index, record) in [&long, &short, &long, &last, &last, &last]
+        .iter()
+        .enumerate()
+    {
+        fasta.extend_from_slice(format!(">record_{index}\n").as_bytes());
+        for line in record.chunks(80) {
+            fasta.extend_from_slice(line);
+            fasta.push(b'\n');
+        }
+    }
+    let path = directory.join("long-trim.fa.xz");
+    std::fs::write(&path, xz(&fasta)).unwrap();
+    let text = base_string(&fasta);
+    let margin = split_settings(LzMode::SkipAndCount).copy_margin as usize;
+    let plain = packets(
+        &mut SimdSequencesReader::new(),
+        &path,
+        &split_settings(LzMode::Off),
+    );
+    let settings = ParserSettings {
+        lz_stream_limits: LzStreamLimits {
+            soft_parsed_bases: 30_000,
+            ..LzStreamLimits::hard_only()
+        },
+        ..split_settings(LzMode::SkipAndCount)
+    };
+    let mut reader = SimdSequencesReader::with_copybacks(copybacks());
+    let tracked = packets(&mut reader, &path, &settings);
+    let decoders = decoder_streams(&tracked);
+    assert_eq!(decoders.len(), 1, "the decoder streams");
+    let (mut cuts, mut destinations) = (0, 0);
+    for (index, stream) in decoders[0].iter().enumerate() {
+        let at = format!("counting stream {index} {:?}", stream.cut);
+        let marker = stream.packets.last().unwrap().lz.as_ref().unwrap();
+        let end = stream.origin + marker.base_range.end;
+        let own_text = &text[stream.origin as usize..end as usize];
+        let (records, _) = check_stream(&stream.packets, own_text, margin, &at);
+        check_sources(&stream.packets, &at);
+        destinations += records;
+        for packet in &stream.packets {
+            for copy in &packet.destinations {
+                let source = copy.source_start_base - copy.margin_before as u64;
+                assert!(source >= stream.floor, "{at}: {copy:?} before the floor");
+                let start = stream.origin + copy.start_base;
+                assert!(
+                    !(42_000..82_000).contains(&start),
+                    "{at}: {copy:?} skipped in the third record"
+                );
+            }
+        }
+        cuts += stream.cut.is_some() as usize;
+    }
+    assert!(cuts > 0, "no cut");
+    // The later copies, of sources past the floor, are still skipped.
+    assert!(destinations > 0, "no copy skipped");
+    let kmers = |packets: &[Packet]| -> HashSet<Vec<u8>> {
+        (packets.iter())
+            .flat_map(|packet| &packet.sequences)
+            .flat_map(|(_, codes)| codes.windows(31).map(<[u8]>::to_vec))
+            .collect()
+    };
+    assert!(kmers(&tracked) == kmers(&plain), "the 31-mers differ");
     std::fs::remove_dir_all(directory).unwrap();
 }

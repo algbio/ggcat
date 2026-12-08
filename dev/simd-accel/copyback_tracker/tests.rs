@@ -487,6 +487,9 @@ struct Sim {
     /// of them), and the base index of each record's first base.
     base_text: Vec<u8>,
     record_starts: Vec<u64>,
+    /// The base 0 of the counting stream being parsed, after cuts: the tracker is told bases
+    /// from it, `bases` stays the decoder stream's.
+    base_offset: u64,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -508,6 +511,7 @@ impl Sim {
             current: Vec::new(),
             base_text: Vec::new(),
             record_starts: Vec::new(),
+            base_offset: 0,
         }
     }
 
@@ -538,14 +542,15 @@ impl Sim {
                         if !continues {
                             self.record_starts.push(self.bases);
                         }
-                        tracker.on_sequence_line_start(self.at as u64, self.bases, continues);
+                        let bases = self.bases - self.base_offset;
+                        tracker.on_sequence_line_start(self.at as u64, bases, continues);
                         self.record_has_line = true;
                         self.line = SimLine::Sequence;
                     }
                 },
                 SimLine::Sequence => {
                     if byte == b'\n' || byte == b'\r' {
-                        tracker.on_sequence_line_end(self.at as u64, self.bases);
+                        tracker.on_sequence_line_end(self.at as u64, self.bases - self.base_offset);
                         self.line = SimLine::Start;
                         self.at += Self::line_end_bytes(text, self.at);
                     } else {
@@ -606,6 +611,32 @@ fn parse_with_skips(
     margin: u64,
     counting: bool,
 ) -> (Sim, CopybackTracker, u64, Vec<CopyDestination>) {
+    let (sim, tracker, skipped, destinations, _) =
+        parse_with_cuts(text, copies, margin, counting, None);
+    (sim, tracker, skipped, destinations)
+}
+
+/// The cuts of [`parse_with_cuts`]: the source floor each skip record was prepared with, as a
+/// base of the decoder stream (0 before the first cut); how many cuts; and the stream offset of
+/// the last cut's floor.
+#[derive(Default)]
+struct Cuts {
+    floors: Vec<u64>,
+    count: usize,
+    last_floor_offset: u64,
+}
+
+/// As [`parse_with_skips`], with a cut, if `cuts` is `(every, carried)`, at every `every`th stop
+/// at a copy's destination: a new counting stream starts there, its base 0 `carried` bases before
+/// the front (or at the decoder stream's base 0), its sources at the stop or later. The skips'
+/// records come back in the decoder stream's base coordinates.
+fn parse_with_cuts(
+    text: &[u8],
+    copies: &[Copyback],
+    margin: u64,
+    counting: bool,
+    cuts: Option<(usize, u64)>,
+) -> (Sim, CopybackTracker, u64, Vec<CopyDestination>, Cuts) {
     let mut tracker = CopybackTracker::new();
     tracker.start_stream(margin as u32, counting);
     tracker.copies.extend(copies.iter().copied());
@@ -616,6 +647,7 @@ fn parse_with_skips(
     tracker.lines.marks = VecDeque::new();
     let mut sim = Sim::new();
     let (mut skipped, mut destinations) = (0, Vec::new());
+    let (mut cut, mut stops, mut floor) = (Cuts::default(), 0, 0);
     loop {
         let next = tracker.next_skip_start().min(text.len() as u64) as usize;
         sim.feed(&mut tracker, text, next);
@@ -624,11 +656,35 @@ fn parse_with_skips(
         }
         let position = sim.at as u64;
         if tracker.pending.is_none() {
+            stops += 1;
+            if let Some((every, carried)) = cuts
+                && stops % every == 0
+            {
+                let front = sim.bases - sim.base_offset;
+                let origin = front.saturating_sub(carried);
+                cut.count += 1;
+                tracker.restart_counting_stream(&TrackerRestart {
+                    origin,
+                    front,
+                    floor_offset: position,
+                    generation: cut.count as u64,
+                });
+                floor = sim.bases;
+                cut.last_floor_offset = position;
+                sim.base_offset += origin;
+            }
             let stop = sim.stop_line(text[sim.at]);
             tracker.prepare_skip(position, stop);
         } else {
             let continues = sim.record_has_line;
-            let skip = tracker.replay_skip(position, sim.bases, continues, Some(&mut destinations));
+            let bases = sim.bases - sim.base_offset;
+            let records = destinations.len();
+            let skip = tracker.replay_skip(position, bases, continues, Some(&mut destinations));
+            for record in &mut destinations[records..] {
+                record.start_base += sim.base_offset;
+                record.source_start_base += sim.base_offset;
+                cut.floors.push(floor);
+            }
             sim.end_sequence();
             sim.bases += skip.bases;
             sim.record_has_line = true;
@@ -638,8 +694,8 @@ fn parse_with_skips(
         }
     }
     sim.end_sequence();
-    tracker.end_file(sim.bases);
-    (sim, tracker, skipped, destinations)
+    tracker.end_file(sim.bases - sim.base_offset);
+    (sim, tracker, skipped, destinations, cut)
 }
 
 /// Each sequence line of the marks: start, bases, length, continues its record.
@@ -665,16 +721,42 @@ fn lines(tracker: &CopybackTracker) -> Vec<(u64, u64, u32, bool)> {
 /// records true to the full parse (see [`check_destination`]). Returns the bytes skipped, and
 /// whether lines were pruned.
 fn check_skips(text: &[u8], copies: &[Copyback], margin: u64, counting: bool) -> (u64, bool) {
+    let (skipped, pruned, _) = check_skips_with_cuts(text, copies, margin, counting, None);
+    (skipped, pruned)
+}
+
+/// As [`check_skips`], with the cuts of [`parse_with_cuts`]: besides, no skip takes its full
+/// source, margins included, from before the floor it was prepared with, and the lines compared
+/// are those past the last cut's floor (the line a cut falls in goes on from the cut). Returns
+/// the cuts taken too.
+fn check_skips_with_cuts(
+    text: &[u8],
+    copies: &[Copyback],
+    margin: u64,
+    counting: bool,
+    cuts: Option<(usize, u64)>,
+) -> (u64, bool, usize) {
     let (full, full_tracker, ..) = parse_with_skips(text, &[], margin, counting);
-    let (sim, tracker, skipped, destinations) = parse_with_skips(text, copies, margin, counting);
+    let (sim, tracker, skipped, destinations, cut) =
+        parse_with_cuts(text, copies, margin, counting, cuts);
     let context = || {
         let mode = if counting { "counting" } else { "skipping" };
-        format!("{} {copies:?} margin {margin} {mode}", text.escape_ascii())
+        format!(
+            "{} {copies:?} margin {margin} {mode} cuts {cuts:?}",
+            text.escape_ascii()
+        )
     };
     assert_eq!(sim.bases, full.bases, "the bases counted: {}", context());
     // The lines, not the marks: a line no sequence line follows right after takes the line end
     // of the mark before it, a guess, which can differ where it is replayed.
-    let (kept, all) = (lines(&tracker), lines(&full_tracker));
+    let mut kept = lines(&tracker);
+    for line in &mut kept {
+        line.1 += sim.base_offset;
+    }
+    if cut.count > 0 {
+        kept.retain(|line| line.0 > cut.last_floor_offset);
+    }
+    let all = lines(&full_tracker);
     assert!(
         all.ends_with(&kept),
         "the lines: {kept:?}, {all:?}: {}",
@@ -682,10 +764,15 @@ fn check_skips(text: &[u8], copies: &[Copyback], margin: u64, counting: bool) ->
     );
     let k = margin as usize + 1;
     assert!(sim.kmers(k) == full.kmers(k), "the k-mers: {}", context());
-    for destination in &destinations {
+    for (destination, &floor) in destinations.iter().zip(&cut.floors) {
         check_destination(&full, destination, margin, counting, &context);
+        assert!(
+            destination.source_start_base - destination.margin_before as u64 >= floor,
+            "{destination:?}: a source before the floor {floor}: {}",
+            context()
+        );
     }
-    (skipped, kept.len() < all.len())
+    (skipped, kept.len() < all.len(), cut.count)
 }
 
 /// Checks the record of a skip against the parse with no skips `full`: its margins are `margin`
@@ -857,6 +944,158 @@ fn random_skips_keep_the_lines_and_the_kmers() {
     assert!(pruned > 100, "{pruned} texts with marks pruned");
     // Skips do happen.
     assert!(skipped > total / 10, "{skipped} of {total} bytes skipped");
+}
+
+/// Random texts as [`random_skips_keep_the_lines_and_the_kmers`]'s, with copies anywhere back.
+fn random_text(next: &mut impl FnMut(usize) -> usize) -> (Vec<u8>, Vec<Copyback>) {
+    let ends: &[&[u8]] = match next(4) {
+        0 => &[b"\r\n"],
+        1 => &[b"\n", b"\r\n", b"\r"],
+        _ => &[b"\n"],
+    };
+    let target = 50 + next(2000);
+    let (mut text, mut copies) = (Vec::new(), Vec::new());
+    while text.len() < target {
+        let newline = ends[next(ends.len())];
+        match next(10) {
+            0 => {
+                text.push(b'>');
+                text.extend((0..next(6)).map(|_| b"ACGTNr"[next(6)]));
+                text.extend_from_slice(newline);
+            }
+            1 if next(4) == 0 => {
+                text.push(b';');
+                text.extend((0..next(4)).map(|_| b"ACGTc"[next(5)]));
+                text.extend_from_slice(newline);
+            }
+            1..=5 => {
+                let width = [0, 1, 3, 10, 30][next(5)];
+                for _ in 0..next(6) {
+                    text.extend((0..width).map(|_| b"ACGTACGTACGTN"[next(13)]));
+                    text.extend_from_slice(newline);
+                }
+            }
+            _ if !text.is_empty() => {
+                let offset = 1 + next(text.len());
+                let len = 1 + next(offset.min(400));
+                let source = text.len() - offset;
+                copies.push(copy(text.len() as u64, offset as u32, len as u32));
+                text.extend_from_within(source..source + len);
+            }
+            _ => {}
+        }
+    }
+    (text, copies)
+}
+
+#[test]
+fn random_skips_with_cuts_keep_the_kmers_and_their_sources_after_the_floor() {
+    let mut random = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move |n: usize| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        (random % n as u64) as usize
+    };
+    let (mut skipped, mut total, mut cuts) = (0, 0, 0);
+    for _ in 0..3000 {
+        let (text, copies) = random_text(&mut next);
+        let counting = next(2) == 0;
+        let every = 1 + next(4);
+        let carried = next(40) as u64;
+        let (bytes, _, cut) = check_skips_with_cuts(
+            &text,
+            &copies,
+            next(7) as u64,
+            counting,
+            Some((every, carried)),
+        );
+        skipped += bytes;
+        total += text.len() as u64;
+        cuts += cut;
+    }
+    assert!(cuts > 3000, "{cuts} cuts");
+    // Skips still happen after cuts.
+    assert!(skipped > total / 50, "{skipped} of {total} bytes skipped");
+}
+
+/// A copy whose source starts at `floor` or later is skipped as with no floor; one whose source
+/// lies before it is not skipped; one across it is skipped from the floor, as the copy starting
+/// there.
+#[test]
+fn the_source_floor_keeps_trims_or_drops_a_copy() {
+    // The source [5, 45) of a copy to 100, as in `prepare`'s cases.
+    let with_floor = |copy: Copyback, floor: u64, counting: bool| {
+        let mut tracker = CopybackTracker::new();
+        tracker.start_stream(3, counting);
+        feed_lines(&mut tracker, SKIP_TEXT);
+        tracker.source_floor_offset = floor;
+        tracker.copies.push_back(copy);
+        let sequence = StopLine::Sequence { bases_before: true };
+        let padding = tracker.prepare_skip(copy.destination, sequence);
+        padding.map(|padding| (copy.destination + padding, tracker.pending.unwrap()))
+    };
+    for counting in [false, true] {
+        let whole = copy(100, 95, 40);
+        assert_eq!(
+            with_floor(whole, 5, counting),
+            with_floor(whole, 0, counting)
+        );
+        assert_eq!(with_floor(whole, 45, counting), None);
+        assert_eq!(with_floor(whole, 60, counting), None);
+        for floor in [6, 14, 20, 25, 30] {
+            let trimmed = copy(100 + (floor - 5), 95, 40 - (floor - 5) as u32);
+            let (start, pending) = with_floor(whole, floor, counting).expect("a skip");
+            let expected =
+                with_floor(trimmed, 0, counting).map(|(start, pending)| (start, pending));
+            assert_eq!(Some((start, pending)), expected, "floor {floor}");
+            assert!(pending.start - pending.offset >= floor + pending.margin_before as u64);
+        }
+        let stats = {
+            let mut tracker = CopybackTracker::new();
+            tracker.start_stream(3, counting);
+            feed_lines(&mut tracker, SKIP_TEXT);
+            tracker.source_floor_offset = 20;
+            tracker.copies.push_back(whole);
+            tracker.prepare_skip(100, StopLine::Sequence { bases_before: true });
+            tracker.floor_stats()
+        };
+        assert_eq!(
+            stats,
+            FloorStats {
+                copies_not_skipped: 0,
+                copies_trimmed: 1,
+                bytes_parsed: 15
+            }
+        );
+    }
+}
+
+/// After a cut in the middle of a line, the line goes on from the cut in the new coordinates,
+/// the older lines are gone, and the window and the file's end stay.
+#[test]
+fn a_restart_reopens_the_line_and_keeps_the_decoder_state() {
+    let mut tracker = CopybackTracker::new();
+    tracker.start_stream(3, true);
+    tracker.set_lz_window(1000);
+    tracker.start_file(Some(500));
+    // `>r` closed, then 4 bases into the first line of `>s`, at 39.
+    let bases = feed_stream(&mut tracker, &SKIP_TEXT[..43]);
+    assert_eq!(bases, 34);
+    tracker.restart_counting_stream(&TrackerRestart {
+        origin: 30,
+        front: 34,
+        floor_offset: 43,
+        generation: 1,
+    });
+    assert!(tracker.lines.marks.is_empty());
+    let open = tracker.lines.open_line.expect("the open line");
+    assert_eq!((open.start, open.bases, open.continues), (43, 4, true));
+    assert_eq!((tracker.lines.window, tracker.file_end), (1000, 500));
+    assert_eq!(tracker.restart_generation(), 1);
+    // The line ends 6 bases on, at 49, in the new coordinates: no panic, one mark from the cut.
+    tracker.on_sequence_line_end(49, 10);
+    assert_eq!(marks(&tracker), vec![(43, 4, 6, 1, 0, true)]);
 }
 
 /// A case of `skip_cases.txt`, the examples the tracker's figures draw: see the file's header.

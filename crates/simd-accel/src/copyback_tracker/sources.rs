@@ -447,6 +447,40 @@ impl SourceRangeBuilder {
             self.open_start_base = Some(start.max(carry_from_base));
         }
     }
+
+    /// The stream offset the sources taken in are below: right after [`Self::emit_packet_ranges`]
+    /// at the front, the offset of the front's base, the first a source at or past it can start
+    /// at.
+    pub(crate) fn swept_offset(&self) -> u64 {
+        self.swept_offset
+    }
+
+    /// A cut starts a new counting stream at the front, base `front`, its base 0 the base
+    /// `origin`, right after [`Self::emit_packet_ranges`] there, with `origin` as the bases
+    /// carried from: the base coordinates are rebased to it, the line the parser is in going on
+    /// from the front. The stream offsets, and the sources pending in them, stay. A base below
+    /// `origin` (none is expected) goes to 0: the ranges only widen, which is safe for them.
+    pub(crate) fn rebase(&mut self, origin: u64, front: u64) {
+        self.swept_base = self.swept_base.saturating_sub(origin);
+        self.last_mapped_base = self.last_mapped_base.saturating_sub(origin);
+        self.current_line_boundaries = (self.current_line_boundaries).map(|(offset, bases)| {
+            debug_assert!(bases <= front, "the line the parser is in starting past it");
+            (offset + (front - bases), front - origin)
+        });
+        self.open_start_base = (self.open_start_base).map(|start| start.saturating_sub(origin));
+        self.closed_base_ranges.retain_mut(|range| {
+            *range = range.start.saturating_sub(origin)..range.end.saturating_sub(origin);
+            !range.is_empty()
+        });
+    }
+
+    /// After [`Self::rebase`], with the front at base `front`: no base past it.
+    pub(crate) fn debug_check_rebased(&self, front: u64) {
+        debug_assert!(self.swept_base <= front && self.last_mapped_base <= front);
+        debug_assert!((self.current_line_boundaries).is_none_or(|(_, bases)| bases <= front));
+        debug_assert!(self.open_start_base.is_none_or(|start| start <= front));
+        debug_assert!((self.closed_base_ranges.iter()).all(|range| range.end <= front));
+    }
 }
 
 #[cfg(test)]

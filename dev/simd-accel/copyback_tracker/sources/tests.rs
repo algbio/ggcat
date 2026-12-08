@@ -257,3 +257,60 @@ fn a_source_starting_in_bytes_skipped_past_starts_where_the_parser_is() {
     // from there to the line's end.
     assert_eq!(cut(&mut ranges, 220, 220), [120..220]);
 }
+
+/// A cut in the middle of a line, rebased to base 65: the ranges after it are those of the same
+/// parse not cut, less 65, a held copy's source over the cut included.
+#[test]
+fn rebased_ranges_are_the_ranges_less_the_origin() {
+    let sources = [(20, 30), (65, 90), (100, 200), (260, 300)];
+    let (mut whole, mut rebased) = (ranges_with(&sources), ranges_with(&sources));
+    for ranges in [&mut whole, &mut rebased] {
+        // Line A at offset 10, bases [0, 50); a header; line B at offset 80, from base 50.
+        ranges.start_line(10, 0);
+        ranges.end_line(60, 50);
+        ranges.start_line(80, 50);
+    }
+    // The cut at base 70, offset 100, the next counting stream from base 65.
+    assert_eq!(cut(&mut whole, 70, 65), cut(&mut rebased, 70, 65));
+    assert_eq!(rebased.swept_offset(), 100);
+    rebased.rebase(65, 70);
+    rebased.debug_check_rebased(5);
+    let less = |ranges: Vec<Range<u64>>| -> Vec<Range<u64>> {
+        ranges
+            .into_iter()
+            .map(|r| r.start - 65..r.end - 65)
+            .collect()
+    };
+    let mut held = vec![SourceEvent::HeldStart(110)];
+    whole.push_source_events(&mut held.clone());
+    rebased.push_source_events(&mut held);
+    whole.end_line(130, 100);
+    rebased.end_line(130, 35);
+    assert_eq!(less(cut(&mut whole, 100, 95)), cut(&mut rebased, 35, 30));
+    let mut end = vec![SourceEvent::HeldEnd(240)];
+    whole.push_source_events(&mut end.clone());
+    rebased.push_source_events(&mut end);
+    whole.start_line(150, 100);
+    rebased.start_line(150, 35);
+    whole.end_line(350, 300);
+    rebased.end_line(350, 235);
+    assert_eq!(less(cut(&mut whole, 300, 300)), cut(&mut rebased, 235, 235));
+}
+
+/// A rebase far into a stream keeps the pending sources by stream offset, near the parser: a
+/// source pushed after it takes a bucket or two, not one per 64 KiB from offset 0.
+#[test]
+fn a_rebase_far_into_the_stream_keeps_the_buckets_near_the_parser() {
+    let far = 1 << 40;
+    let mut ranges = SourceRangeBuilder::new();
+    ranges.start_line(far, 0);
+    ranges.end_line(far + 1000, 1000);
+    cut(&mut ranges, 1000, 990);
+    ranges.rebase(990, 1000);
+    let mut source = vec![SourceEvent::Complete(far + 1100, far + 1200)];
+    ranges.push_source_events(&mut source);
+    assert!(ranges.pending_by_start_bucket.len() <= 2);
+    ranges.start_line(far + 1050, 10);
+    ranges.end_line(far + 1300, 260);
+    assert_eq!(cut(&mut ranges, 260, 260), [60..160]);
+}

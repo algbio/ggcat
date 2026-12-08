@@ -41,7 +41,7 @@ use io::concurrent::temp_reads::extra_data::{
     SequenceExtraDataCombiner, SequenceExtraDataConsecutiveCompression, TempBuffer,
 };
 use io::sequences_stream::{GenericSequencesStream, SequenceInfo};
-use io::simd::{DEFAULT_IDENT_CAPACITY, LzMode, ParserSettings, SequenceBuffer};
+use io::simd::{DEFAULT_IDENT_CAPACITY, LzMode, LzStreamLimits, ParserSettings, SequenceBuffer};
 use parallel_processor::buckets::writers::compressed_binary_writer::{
     CompressedBinaryWriter, CompressionLevelInfo, EncoderMemoryUsage,
 };
@@ -1300,6 +1300,10 @@ impl GenericMinimizerBucketing {
                 copy_margin: lz_mode.copy_margin(k, m),
                 // Only the packets of counted streams place them.
                 packet_lane_count: hashes::simd::SIMD_LANES,
+                lz_stream_limits: {
+                    let (parsed_bases, copies, min_windows) = config::lz_stream_soft_limits();
+                    LzStreamLimits::production(parsed_bases, copies, min_windows)
+                },
             },
             counting_streams: lz_streams,
             compactions: CompactionQueue::new(

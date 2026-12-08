@@ -1794,6 +1794,7 @@ fn check_input(
         copybacks_min_len: 0,
         copy_margin: 0,
         packet_lane_count: 0,
+        lz_stream_limits: crate::sequence_buffer::LzStreamLimits::hard_only(),
     }
     .parser(kernel);
     if random.chance(250) {

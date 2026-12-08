@@ -173,6 +173,26 @@ impl LineMarkings {
         self.window = 0;
     }
 
+    /// A cut starts a new counting stream at the base `front`, its base 0 the base `origin`: the
+    /// marks go, as no source of the new one lies in their lines (its sources start at the front
+    /// or later), and the line the parser is in goes on from the front, its first base `front -
+    /// origin`. Continuing its record, unless it starts right at the front: the record's start
+    /// lies in the old counting stream. The window stays, and the marks' capacity.
+    pub(super) fn restart_at(&mut self, origin: u64, front: u64) {
+        self.marks.clear();
+        self.open_line = self.open_line.map(|open| {
+            debug_assert!(
+                open.bases <= front,
+                "the line the parser is in starting past it"
+            );
+            OpenLine {
+                start: open.start + (front - open.bases),
+                bases: front - origin,
+                continues: open.continues || open.bases < front,
+            }
+        });
+    }
+
     /// Records the sequence lines of `line`, after every one recorded so far: as more lines of
     /// the last mark when they go on with it (see [`LineMark::extend_with`]). A new mark that
     /// would grow the marks' capacity first drops the old ones it can, see [`Self::prune`].

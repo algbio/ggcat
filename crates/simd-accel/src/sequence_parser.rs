@@ -8,9 +8,10 @@ use crate::masks::Neon;
 use crate::masks::{Avx2, Ssse3};
 use crate::masks::{Kernel, MaskKernel, Portable};
 use crate::sequence_buffer::CopyDestination;
-use crate::sequence_buffer::{SequenceBuffer, SequenceDescription};
+use crate::sequence_buffer::{CutReason, LzStreamLimits, SequenceBuffer, SequenceDescription};
 pub use blocks::BLOCK_SIZE;
 use blocks::BlockMasks;
+pub(crate) use buffer::TrackerRestart;
 use buffer::{BufferWriter, PacketStamps};
 use state_machine::ParserState;
 use utils::dna_sequence::DnaSequencesFileType;
@@ -174,6 +175,11 @@ pub(crate) trait CopyStops {
     /// copy's skip, if any, with the stream's margins, and returns how far ahead it starts.
     fn prepare_skip(&mut self, position: u64, stop: StopLine) -> Option<u64>;
 
+    /// Drops the skip prepared, its copy parsed whole instead: the parser's next stop is the
+    /// next copy's destination. For a skip whose region does not fit a packet (see
+    /// [`SequenceParser::keep_skip_in_packet`]).
+    fn cancel_skip(&mut self);
+
     /// At the prepared skip's start, stream offset `position`, the stream's base `bases` next:
     /// replays the skipped lines, the skip's record going to `destinations`, and returns the
     /// bytes and the bases skipped.
@@ -184,6 +190,16 @@ pub(crate) trait CopyStops {
         continues: bool,
         destinations: Option<&mut Vec<CopyDestination>>,
     ) -> Skip;
+
+    /// A cut ended the counting stream and started the next one in the same decoder stream (see
+    /// [`TrackerRestart`]): the tracker's base coordinates go to the new one's, and no skip takes
+    /// its source before the floor. Given by [`SequenceParser::sync_tracker`] before the tracker
+    /// is next told of a base or asked for a skip.
+    fn restart_counting_stream(&mut self, restart: &TrackerRestart);
+
+    /// The cuts of the decoder stream given so far by [`Self::restart_counting_stream`]: checked
+    /// against the writer's in debug builds, so that no call telling a base misses a cut.
+    fn restart_generation(&self) -> u64;
 }
 
 /// The tracker of an input with no LZ copies: it never stops the parser. Of no size, so that an
@@ -212,6 +228,10 @@ impl CopyStops for NoStops {
         unreachable!("a stop with no LZ copies")
     }
 
+    fn cancel_skip(&mut self) {
+        unreachable!("a stop with no LZ copies")
+    }
+
     fn replay_skip(
         &mut self,
         _position: u64,
@@ -221,24 +241,66 @@ impl CopyStops for NoStops {
     ) -> Skip {
         unreachable!("a stop with no LZ copies")
     }
+
+    fn restart_counting_stream(&mut self, _restart: &TrackerRestart) {
+        unreachable!("a cut with no LZ copies")
+    }
+
+    fn restart_generation(&self) -> u64 {
+        0
+    }
 }
 
 /// Streams with LZ copies: their setup, and the parser's stops and skips.
 impl SequenceParser {
-    /// A new stream with LZ copies starts: its bases are counted from 0, and each copy's skip
-    /// leaves `copy_margin` bases to parse at each of its ends (see
+    /// A new decoder stream with LZ copies starts: its bases are counted from 0, and each copy's
+    /// skip leaves `copy_margin` bases to parse at each of its ends (see
     /// [`crate::sequence_parser::LzMode::copy_margin`]). With `counted`, the copies are counted:
-    /// the buffers of its tracked inputs are the packets of the stream of that id, stamped (see
-    /// [`SequenceBuffer::lz_packet`]), and [`Self::send_stream_end`] ends them.
-    pub fn start_stream(&mut self, copy_margin: u32, counted: Option<u64>) {
+    /// the buffers of its tracked inputs are the packets of the counting stream of that id,
+    /// stamped (see [`SequenceBuffer::lz_packet`]), and [`Self::send_stream_end`] ends them. Past
+    /// `limits`, the writer cuts the counting stream and the decoder stream goes on in a new one,
+    /// with a new id and its own base coordinates.
+    pub fn start_stream(&mut self, copy_margin: u32, counted: Option<u64>, limits: LzStreamLimits) {
         debug_assert!(
             self.writer.packets.is_none(),
             "a stream started before the last ended"
         );
         self.writer.front_base = 0;
-        self.writer.packets = counted.map(|stream| PacketStamps::new(stream, copy_margin as u64));
+        self.writer.packets =
+            counted.map(|stream| PacketStamps::new(stream, copy_margin as u64, limits));
+        self.writer.pending_tracker_restart = None;
+        self.writer.restart_generation = 0;
         self.stops.copy_margin = copy_margin as u64;
         self.stops.skip_end = 0;
+    }
+
+    /// Gives the tracker the cut the writer took since it last told it of a base, if any (see
+    /// [`CopyStops::restart_counting_stream`]). Called before every call telling the tracker a
+    /// base or asking it for a skip.
+    #[inline(always)]
+    pub(super) fn sync_tracker<T: CopyStops>(&mut self, tracker: &mut T) {
+        if T::TRACKS {
+            if let Some(restart) = self.writer.pending_tracker_restart.take() {
+                tracker.restart_counting_stream(&restart);
+            }
+            debug_assert_eq!(
+                tracker.restart_generation(),
+                self.writer.restart_generation,
+                "the tracker missed a cut"
+            );
+        }
+    }
+
+    /// The tracked file being read ends: the tracker ends the line it ends in, if any, at the
+    /// front (see [`CopybackTracker::end_file`]), any cut given first.
+    pub fn end_tracked_file(&mut self, tracker: &mut CopybackTracker) {
+        self.sync_tracker(tracker);
+        tracker.end_file(self.writer.front_base);
+    }
+
+    /// The cuts taken in the decoder stream so far, soft then hard.
+    pub fn lz_stream_cuts(&self) -> [u64; 2] {
+        self.writer.cuts()
     }
 
     /// The base index of the stream's next base, see [`Self::start_stream`].
@@ -283,6 +345,12 @@ impl SequenceParser {
         // A stop comes only in a tracked input: its packets are stamped if its copies are counted.
         let counting = self.writer.stamps_packets();
         if !tracker.has_pending_skip() {
+            if counting && let Some(reason) = self.writer.stop_cut_due() {
+                // Before the skip is prepared, so that it is prepared in the new counting stream,
+                // from its sources only.
+                self.cut_at_stop(reason, exchange_buffer);
+            }
+            self.sync_tracker(tracker);
             let stop = self.stop_line(first);
             let padding = tracker.prepare_skip(position, stop);
             if self.state == ParserState::FastaSequence {
@@ -292,7 +360,7 @@ impl SequenceParser {
             if let Some(padding) = padding
                 && counting
             {
-                self.keep_skip_in_packet(padding, exchange_buffer);
+                self.keep_skip_in_packet(padding, tracker, exchange_buffer);
             }
             return position;
         }
@@ -306,6 +374,7 @@ impl SequenceParser {
             "{:?}: a skip starting out of a sequence line",
             self.state
         );
+        self.sync_tracker(tracker);
         let skip = tracker.replay_skip(
             position,
             self.writer.front_base,
@@ -361,11 +430,14 @@ impl SequenceParser {
     /// stop to its end margin, in one packet: the buffer is handed over at the stop if it might
     /// not take the region's bases with no hand-over (a block copied whole per 64 bases, and the
     /// blocks cut at its ends), or if it holds [`MAX_PACKET_DESTINATIONS`] skips' records; then
-    /// no hand-over comes before the end margin is parsed.
+    /// no hand-over comes before the end margin is parsed. A region the buffer still cannot take
+    /// (a copy the source floor trimmed, its front parsed, as long as the copy) is not kept: the
+    /// skip is cancelled, its copy parsed.
     #[cold]
-    fn keep_skip_in_packet(
+    fn keep_skip_in_packet<T: CopyStops>(
         &mut self,
         padding: u64,
+        tracker: &mut T,
         exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
     ) {
         let bases = (padding + self.stops.copy_margin) as usize;
@@ -373,16 +445,46 @@ impl SequenceParser {
         if self.writer.room_bytes() < needed
             || self.writer.buffer.copy_destinations.len() >= MAX_PACKET_DESTINATIONS
         {
-            let shifted = matches!(
-                self.state,
-                ParserState::FastaWrapped
-                    | ParserState::FastaLineStart { wrapped: true }
-                    | ParserState::FastaComment { wrapped: true }
-            );
+            let shifted = self.is_shifted();
+            // The skip is prepared in the counting stream being stamped: no cut here.
+            self.writer.cuts_blocked = true;
             self.writer.hand_over_at_stop(shifted, exchange_buffer);
+            self.writer.cuts_blocked = false;
+        }
+        if self.writer.room_bytes() < needed {
+            tracker.cancel_skip();
+            return;
         }
         let packets = self.writer.packets.as_mut().expect("stamped packets");
         packets.no_cut_before = u64::MAX;
+    }
+
+    /// Whether the record's bases so far are appended shifted, after
+    /// [`BufferWriter::start_shifting`]: in a wrapped FASTA record.
+    fn is_shifted(&self) -> bool {
+        matches!(
+            self.state,
+            ParserState::FastaWrapped
+                | ParserState::FastaLineStart { wrapped: true }
+                | ParserState::FastaComment { wrapped: true }
+        )
+    }
+
+    /// Cuts the counting stream at a stop, for `reason`, before its skip is prepared: in a
+    /// record's first line, the record's bases switch to shifted first, as the stop does anyway,
+    /// so that the hand-over splits it as one at a prepared skip does.
+    #[cold]
+    fn cut_at_stop(
+        &mut self,
+        reason: CutReason,
+        exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer,
+    ) {
+        if self.state == ParserState::FastaSequence {
+            self.writer.start_shifting();
+            self.state = ParserState::FastaWrapped;
+        }
+        let shifted = self.is_shifted();
+        self.writer.cut_at_stop(reason, shifted, exchange_buffer);
     }
 }
 
@@ -406,6 +508,9 @@ pub struct ParserSettings {
     /// The lanes of the SIMD minimizer finder whose starts each packet of a counted stream
     /// places, none with 0: see [`SequenceParser::with_packet_lane_count`].
     pub packet_lane_count: usize,
+    /// When a counted decoder stream is cut into counting streams: see
+    /// [`SequenceParser::start_stream`].
+    pub lz_stream_limits: LzStreamLimits,
 }
 
 impl ParserSettings {

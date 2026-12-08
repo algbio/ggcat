@@ -13,7 +13,7 @@ use parallel_processor::buckets::writers::compressed_binary_writer::{
 use parallel_processor::buckets::writers::lock_free_binary_writer::LockFreeCheckpointSize;
 use parallel_processor::memory_data_size::MemoryDataSize;
 use parallel_processor::memory_fs::file::internal::MemoryFileMode;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 pub type BucketIndexType = u16;
@@ -255,6 +255,22 @@ tunables! {
     /// the stream ends.
     #[min = 16]
     pub const LZ_QUEUE_FILE_CHUNK_PACKETS: u64 = 128;
+    /// The soft limits of a counting stream: once the bases of its packets' sequences reach the
+    /// first, or their skipped copies the second, the parser cuts it at the next hand-over or
+    /// stop, and the decoder stream goes on in a new counting stream, counted on its own (the
+    /// copies whose sources lie before the cut are parsed). `always` (the largest value) is no
+    /// limit. A hard limit on the bases a counting stream spans applies whatever these are.
+    /// 200,000 copies keep each queue small (tar100 peak RSS 4.8 GiB, 6.2 with no limit) at no
+    /// measurable time, 8% of the copies parsed for the cuts; lower limits cost time.
+    #[min = 1]
+    pub const LZ_STREAM_SOFT_PARSED_BASES: u64 = u64::MAX;
+    #[min = 1]
+    pub const LZ_STREAM_SOFT_COPIES: u64 = 200_000;
+    /// The LZ windows a counting stream spans at least before a soft limit cuts it: a cut loses
+    /// about half a window's copies, so 8 bound the loss to about 6% of the copies, even where
+    /// 200,000 copies span a few windows only (salmonella: 2.7, 18% of the copies lost).
+    #[min = 0]
+    pub const LZ_STREAM_SOFT_MIN_WINDOWS: u64 = 8;
 }
 
 /// Checks that the tunables that bound one another are in order. Each listed value must be at
@@ -326,6 +342,32 @@ pub static OUTPUT_COMPRESSION_LEVEL: AtomicU32 = AtomicU32::new(2);
 pub static PREFER_MEMORY: AtomicBool = AtomicBool::new(false);
 /// Whether the next builds read their inputs whole, ignoring their LZ copies.
 pub static LZ_OFF: AtomicBool = AtomicBool::new(false);
+/// For the next builds, the soft limits of a counting stream in place of
+/// [`LZ_STREAM_SOFT_PARSED_BASES`] and [`LZ_STREAM_SOFT_COPIES`], which are read once per
+/// process: 0 is no override.
+pub static LZ_STREAM_SOFT_PARSED_BASES_OVERRIDE: AtomicU64 = AtomicU64::new(0);
+pub static LZ_STREAM_SOFT_COPIES_OVERRIDE: AtomicU64 = AtomicU64::new(0);
+/// For the next builds, [`LZ_STREAM_SOFT_MIN_WINDOWS`] in its place: `u64::MAX` is no override,
+/// as 0 windows is a value.
+pub static LZ_STREAM_SOFT_MIN_WINDOWS_OVERRIDE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The soft limits of a counting stream, parsed bases, copies, then the windows it spans at
+/// least before they cut it: the overrides if set, else the tunables.
+pub fn lz_stream_soft_limits() -> (u64, u64, u64) {
+    let pick = |over: &AtomicU64, tunable: u64| match over.load(Ordering::Relaxed) {
+        0 => tunable,
+        value => value,
+    };
+    let min_windows = match LZ_STREAM_SOFT_MIN_WINDOWS_OVERRIDE.load(Ordering::Relaxed) {
+        u64::MAX => *LZ_STREAM_SOFT_MIN_WINDOWS,
+        value => value,
+    };
+    (
+        pick(&LZ_STREAM_SOFT_PARSED_BASES_OVERRIDE, *LZ_STREAM_SOFT_PARSED_BASES),
+        pick(&LZ_STREAM_SOFT_COPIES_OVERRIDE, *LZ_STREAM_SOFT_COPIES),
+        min_windows,
+    )
+}
 
 pub fn get_memory_mode(swap_priority: usize) -> MemoryFileMode {
     if PREFER_MEMORY.load(Ordering::Relaxed) {
