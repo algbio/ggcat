@@ -15,7 +15,8 @@ fn cut(lanes: &mut HeldSuperkmerLanes, superkmers: &[Held]) -> (Vec<u8>, PacketS
             out.extend_from_slice(&position.to_le_bytes())
         });
     }
-    let staged = lanes.take_packet_staging();
+    let (staged, dropped, normal) = lanes.take_packet_staging();
+    assert_eq!((dropped, normal), (0, 0));
     let records = lanes.lane_record_bytes().flatten().copied().collect();
     lanes.clear_lanes();
     (records, staged)
@@ -70,7 +71,7 @@ fn lanes_are_in_stream_order() {
             "packet {packet}"
         );
         let records = records(&held);
-        let staged = staged.test_staged_superkmers();
+        let staged = staged.test_staged_superkmer_refs();
         assert_eq!(records.len(), expected.len());
         assert_eq!(staged.len(), expected.len());
         for (local, (&(position, bases, lane), (record, entry))) in
@@ -81,9 +82,10 @@ fn lanes_are_in_stream_order() {
                 (bases as u16, lane as u8, position),
                 "record {local}"
             );
-            let (staged_position, staged_bases, bucket) = *entry;
+            let (staged_position, staged_bases, superkmer) = *entry;
             assert_eq!((staged_position, staged_bases as usize), (position, bases));
-            assert_eq!(bucket, bases as u16, "staged {local}");
+            assert_eq!(superkmer.local_index, local as u32);
+            assert_eq!(superkmer.bucket, bases as u16);
         }
     }
 }

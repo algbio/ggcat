@@ -20,10 +20,11 @@ use crate::deduplicator::{
     deduplicator_memory,
 };
 use crate::lz_superkmers::{
-    FinishedStreamFiles, HeldSuperkmerLanes, LzStreamRegistry, PairingJob, PairingQueue,
-    PairingScratch, StagedPacket, StagedSuperkmer, Verdict, decode_colors,
-    has_stream_base_position, pair_shard, split_into_pairing_jobs,
+    CountingParams, CutPacket, HeldSuperkmerLanes, LzStreamRegistry, PairingJob, PairingQueue,
+    PairingScratch, StagedSuperkmer, Verdict, decode_colors, has_stream_base_position, pair_shard,
+    split_into_pairing_jobs,
 };
+use crossbeam::channel::{Receiver, Sender};
 use crate::queue_data::MinimizerBucketingQueueData;
 use crate::reader::MinimizerBucketingFilesReader;
 use bincode::{Decode, Encode};
@@ -32,7 +33,6 @@ use config::{
     MINIMIZER_BUCKETS_COMPACTED_CHECKPOINT_SIZE, MINIMIZER_DEDUPLICATION_MEMORY,
     READ_INTERMEDIATE_CHUNKS_SIZE, SwapPriority,
 };
-use crossbeam::channel::{Receiver, Sender};
 use ggcat_logging::stats;
 use hashes::HashableSequence;
 use io::compressed_read::CompressedRead;
@@ -378,16 +378,15 @@ pub struct MinimizerBucketingExecutionContext<
     /// How the readers parse their inputs into the packets' buffers.
     pub parser_settings: ParserSettings,
 
-    /// The counting streams' commits, when the LZ copies are counted: see
-    /// [`lz_superkmers::stream`].
+    /// The counting streams' commits, when the LZ copies are counted.
     pub counting_streams: Option<LzStreamRegistry>,
 
     /// The buckets waiting for a compaction, which the compute threads run when no packet is
     /// waiting for them: see [`compaction_queue`].
     pub compactions: CompactionQueue,
 
-    /// The pairing jobs of the counted streams, which the compute threads run: see
-    /// [`lz_superkmers::pairing`].
+    /// The pairing jobs of the counting streams ended, which the compute threads run between
+    /// packets: see [`lz_superkmers::pairing`].
     pub pairing_queue: PairingQueue,
 
     pub forward_only: bool,
@@ -559,14 +558,14 @@ impl<
         true
     }
 
-    /// Sends the pairing jobs of the streams of files `finished`, whose last commit is done; a
-    /// thread with no sender pairs them itself.
+    /// Sends the pairing jobs of the streams whose last commit is done; a thread with no sender
+    /// pairs them itself.
     fn dispatch_finished_streams(
         &mut self,
-        finished: Vec<FinishedStreamFiles>,
+        counting_streams: &LzStreamRegistry,
         compactor: &mut Option<BucketsCompactor<SingleData, MultipleData, Executor::FlagsCount>>,
     ) {
-        for files in finished {
+        for files in counting_streams.take_finished_files() {
             for job in split_into_pairing_jobs(&files, KEEP_FILES.load(Ordering::Relaxed)) {
                 match &self.job_sender {
                     Some(sender) => self.context.pairing_queue.send_job(sender, job),
@@ -587,7 +586,7 @@ impl<
         // No packet is left for any thread: none starts a commit, and so a sender, from now.
         self.context.pairing_queue.drop_shared_sender();
         if let Some(lz_streams) = counting_streams {
-            self.dispatch_finished_streams(lz_streams.take_finished_files(), compactor);
+            self.dispatch_finished_streams(lz_streams, compactor);
         }
         self.job_sender = None;
         while let Ok(job) = run_blocking_op(|| self.job_receiver.recv()) {
@@ -632,9 +631,9 @@ impl<
         let context = context.global.deref();
         let lz_streams = context.counting_streams.as_ref();
         // The held superkmers of the packet being cut, one buffer per SIMD lane, each given its
-        // verdict as its lane finds it: the margins' superkmers a counted stream's copies count
+        // verdict as its lane finds it: the margins' superkmers a counting stream's copies count
         // through their sources dropped, the others' records written for the stream's superkmer
-        // file and staged for the commit, lane after lane.
+        // file and kept for its queue input, lane after lane.
         let mut lanes = HeldSuperkmerLanes::default();
         context.compactions.set_waker(ops.packets_waker());
         context.pairing_queue.set_packets_waker(ops.packets_waker());
@@ -651,7 +650,7 @@ impl<
             DEFAULT_PER_CPU_BUFFER_SIZE.as_bytes() as usize,
             context.common.k,
         );
-        // The held superkmers of the counted streams, written with their multiplicities by
+        // The held superkmers of the counting streams, written with their multiplicities by
         // their pairing.
         let mut pairing = ThreadPairing::<SingleData, MultipleData, Executor>::new(
             context,
@@ -669,6 +668,9 @@ impl<
             let thread_id = ggcat_logging::generate_stat_id!();
         );
 
+        // Under counting, the held superkmers are at most `2k - m` bases long, so that none
+        // crosses both edges of a copy, and how far back one crossing an edge starts is bounded.
+        let counting = lz_streams.map(|lz_streams| lz_streams.counting_params);
         loop {
             // A packet if one is waiting, else a queued compaction or pairing job.
             let packet = match ops.receive_packet_or(|| {
@@ -698,14 +700,15 @@ impl<
 
             // Already split at the bytes that are not ACGT, those shorter than k left out.
             let buffer = &input_packet.buffer;
-            // A packet of a stream whose copies are skipped and counted: only those are stamped.
-            let counted = buffer.lz_packet().is_some();
-            if counted {
+            // A packet of a counting stream, which holds superkmers back.
+            let lz_packet = buffer.lz_packet();
+            let holding = lz_packet.is_some();
+            if let Some(counting) = counting.filter(|_| holding) {
                 let (destinations, sources) =
                     (buffer.copy_destinations(), buffer.source_base_ranges());
                 let sequences = (buffer.stream_bases().iter().zip(buffer.descriptions()))
                     .map(|(&start, sequence)| start..start + sequence.bases_len as u64);
-                lanes.begin_packet(destinations, sources, sequences, context.common.k as u64);
+                lanes.begin_packet(destinations, sources, sequences, counting.k as u64);
             }
             sequences_count += buffer.len() as u64;
             total_bases += buffer
@@ -723,7 +726,7 @@ impl<
                     context.common.buckets_count.normal_buckets_count_log,
                     context.common.second_buckets_count.normal_buckets_count_log,
                     |info| {
-                        let classified = counted && has_stream_base_position(&info);
+                        let hold = holding && has_stream_base_position(&info);
                         let PushSequenceInfo {
                             bucket,
                             second_bucket,
@@ -738,19 +741,22 @@ impl<
                             cuts,
                         } = info;
 
-                        if classified {
+                        if hold {
                             // Its verdict as its lane finds it (see
                             // `HeldSuperkmerLanes::classify`): to its stream's superkmer file, as
-                            // the packet's next held superkmer, and staged with its coordinates,
-                            // for its stream's commit, and its pairing to give it its
-                            // multiplicity; dropped, a skipped copy counting it through its
-                            // source; or, outside every source range, to its bucket at once, as no
-                            // copy counts through it. No colours: only uncoloured streams count.
-                            let (k, m) = (context.common.k, context.common.m);
+                            // the packet's next held superkmer, and kept with its coordinates,
+                            // for its stream's queue input, to push it to the queue and its
+                            // pairing to give it its multiplicity; dropped, a skipped copy
+                            // counting it through its source; or, outside every source range, to
+                            // its bucket at once, as no copy counts through it. No colours: only
+                            // uncoloured streams count.
+                            let Some(CountingParams { k, m, .. }) = counting else {
+                                unreachable!("superkmer files without counting");
+                            };
                             let bases = sequence.bases_count();
                             // No held superkmer is longer: a duplicated minimizer's are cut where
                             // its rightmost copy changes (`duplicate_positions`), as the margins
-                            // need.
+                            // and the queue's references need.
                             debug_assert!(
                                 bases <= 2 * k - m,
                                 "a held superkmer of {bases} bases, over 2k - m"
@@ -805,19 +811,23 @@ impl<
                     },
                 );
             }
-            if let (Some(lz), Some(lz_streams)) = (buffer.lz_packet(), lz_streams) {
+
+            if let (Some(lz), Some(lz_streams)) = (lz_packet, lz_streams) {
                 // Its held superkmers, lane after lane, in stream order: the local indices of its
-                // block, written before its staging, so that the stream's last commit finds every
-                // block written. Committed in stream order.
-                let staged = lanes.take_packet_staging();
-                let packet = StagedPacket {
-                    packet_info: lz.clone(),
-                    staging: staged,
-                };
-                lz_streams.stage_and_commit(packet, lanes.lane_record_bytes());
+                // block, written before its queue input, so that the stream's last commit finds
+                // every block written. Committed in stream order, by chunks of packets.
+                let (staged, _dropped, _normal) = lanes.take_packet_staging();
+                // Its queue input encoded here, in parallel: its commit only appends it.
+                let packet = CutPacket::cut(
+                    lz.clone(),
+                    &staged,
+                    buffer.copy_destinations(),
+                    lanes.queue_block_builder(lz_streams.counting_params),
+                );
+                lz_streams.write_and_commit(packet, lanes.lane_record_bytes());
                 lanes.clear_lanes();
                 // The streams this thread's commits ended.
-                pairing.dispatch_finished_streams(lz_streams.take_finished_files(), compactor);
+                pairing.dispatch_finished_streams(lz_streams, compactor);
             }
 
             context
@@ -1225,8 +1235,7 @@ impl GenericMinimizerBucketing {
             None
         };
 
-        // Counting the skipped copies: the ordered commits of their streams (see
-        // `lz_superkmers::stream`).
+        // Counting the skipped copies: the commits of their streams (see `lz_superkmers::stream`).
         let lz_streams = (lz_mode == LzMode::SkipAndCount).then(|| {
             // A superkmer file's record names its bucket in 16 bits.
             assert!(
@@ -1236,6 +1245,11 @@ impl GenericMinimizerBucketing {
                 buckets_count.total_buckets_count
             );
             LzStreamRegistry::new(
+                CountingParams {
+                    k,
+                    m,
+                    first_extra_bucket: buckets_count.normal_buckets_count,
+                },
                 output_path,
                 u32::try_from(*config::LZ_PAIRING_PACKETS_PER_SHARD)
                     .expect("pairing shards of more than 4 Gi packets"),

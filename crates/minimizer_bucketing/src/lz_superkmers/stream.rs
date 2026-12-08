@@ -1,75 +1,91 @@
 //! The ordered commit of the counting streams' packets across compute threads. Each thread cuts any
-//! packet and stages it with its stream (its staging: see [`super::lanes`]); whichever thread holds
-//! the stream's queue commits the staged packets to it in packet order, until the next one is
-//! missing (see [`StreamQueue`]). A thread finding the queue held leaves its packet to the holder,
+//! packet and writes its queue input to its stream's queue files, by chunks of consecutive packets
+//! (see [`super::queue_file`]); once a chunk holds every one of its packets, whichever thread holds
+//! the stream's queue commits the complete chunks to it in order, until the next one is not
+//! complete (see [`StreamQueue`]). A thread finding the queue held leaves its chunk to the holder,
 //! which looks once more after letting the queue go: no thread waits for another's commit, and no
-//! packet is left behind.
+//! chunk is left behind. Nothing waits for the commits: a packet is in its chunk's file once cut.
 
-use super::buffer::StreamQueue;
+use super::buffer::{CountingParams, StreamQueue, build_queue_block};
 use super::files::SuperkmerFileWriter;
 use super::lanes::PacketStaging;
 use super::pairing::FinishedStreamFiles;
-use io::simd::LzPacketInfo;
+use super::queue::block::{PacketQueueBlock, PacketQueueBlockBuilder};
+use super::queue_file::{QueueChunkFiles, read_chunk_blocks, read_queue_file_packet};
+use io::simd::{CopyDestination, LzPacketInfo};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// A packet of a counting stream, owned from its staging to its commit: its stamp and its held
-/// superkmers.
-pub struct StagedPacket {
+/// A packet of a counting stream as cut: its stamp, and its queue input, encoded where it was cut
+/// (see [`super::queue::block`]).
+pub struct CutPacket {
     pub packet_info: LzPacketInfo,
-    pub staging: PacketStaging,
+    pub queue_block: PacketQueueBlock,
 }
 
-/// A stream's packets staged and not committed yet, and the next one to commit.
-#[derive(Default)]
-struct PendingPackets {
-    next_packet: u64,
-    staged_by_index: BTreeMap<u64, StagedPacket>,
+impl CutPacket {
+    /// The packet `packet_info` as cut: its held superkmers and the edges of its skipped copies
+    /// `staging`, the copies `destinations`, its queue input encoded by `builder`.
+    pub fn cut(
+        packet_info: LzPacketInfo,
+        staging: &PacketStaging,
+        destinations: &[CopyDestination],
+        builder: &mut PacketQueueBlockBuilder,
+    ) -> Self {
+        let queue_block = build_queue_block(builder, packet_info.packet, staging, destinations);
+        Self {
+            packet_info,
+            queue_block,
+        }
+    }
 }
 
 struct CountingStream {
-    pending: Mutex<PendingPackets>,
     /// Taken with `try_lock` only: whoever holds it commits.
     lz_queue: Mutex<StreamQueue>,
-    /// Written by the threads cutting the packets, each packet's block before its staging.
+    /// Written by the threads cutting the packets, each packet's block before its queue block.
     superkmer_file: SuperkmerFileWriter,
-}
-
-impl CountingStream {
-    /// The next packet to commit, taken out, if staged.
-    fn take_next_staged_packet(&self) -> Option<StagedPacket> {
-        let mut pending = self.pending.lock();
-        let next = pending.next_packet;
-        let packet = pending.staged_by_index.remove(&next)?;
-        pending.next_packet += 1;
-        Some(packet)
-    }
+    /// Its packets' queue inputs, by chunks of packets.
+    queue_files: QueueChunkFiles,
 }
 
 /// The counting streams of the run, by stream id: each made by the first of its packets, and
 /// gone once its end marker is committed.
 pub struct LzStreamRegistry {
     streams: Mutex<FxHashMap<u64, Arc<CountingStream>>>,
-    /// Where the streams write their superkmer files, and the packets of each pairing shard.
+    pub counting_params: CountingParams,
+    /// Where the streams write their superkmer files and queue inputs, and the packets of each
+    /// pairing shard.
     folder: PathBuf,
     packets_per_shard: u32,
+    /// The packets of a chunk of a stream's queue files
+    /// ([`config::LZ_QUEUE_FILE_CHUNK_PACKETS`]).
+    queue_file_chunk_packets: u64,
     /// The files of the streams ended, waiting for their pairing jobs.
     finished_files: Mutex<Vec<FinishedStreamFiles>>,
 }
 
 impl LzStreamRegistry {
-    /// Streams writing their superkmer files in `folder`, paired in shards of
+    /// Streams counting with `counting_params`, their files in `folder`, paired in shards of
     /// `packets_per_shard` packets.
-    pub fn new(folder: &Path, packets_per_shard: u32) -> Self {
+    pub fn new(counting_params: CountingParams, folder: &Path, packets_per_shard: u32) -> Self {
         Self {
             streams: Mutex::default(),
+            counting_params,
             folder: folder.to_path_buf(),
             packets_per_shard,
+            queue_file_chunk_packets: *config::LZ_QUEUE_FILE_CHUNK_PACKETS,
             finished_files: Mutex::default(),
         }
+    }
+
+    /// With chunks of `chunk_packets` packets in the streams' queue files, whatever the
+    /// configuration says (tests).
+    pub fn with_queue_file_chunk_packets(mut self, chunk_packets: u64) -> Self {
+        self.queue_file_chunk_packets = chunk_packets;
+        self
     }
 
     /// The stream of id `stream_id`, made if it is its first packet.
@@ -78,12 +94,16 @@ impl LzStreamRegistry {
         (streams.entry(stream_id))
             .or_insert_with(|| {
                 Arc::new(CountingStream {
-                    pending: Mutex::default(),
                     lz_queue: Mutex::new(StreamQueue::new(stream_id, self.packets_per_shard)),
                     superkmer_file: SuperkmerFileWriter::new(
                         &self.folder,
                         stream_id,
                         self.packets_per_shard,
+                    ),
+                    queue_files: QueueChunkFiles::new(
+                        &self.folder,
+                        stream_id,
+                        self.queue_file_chunk_packets,
                     ),
                 })
             })
@@ -91,36 +111,40 @@ impl LzStreamRegistry {
     }
 
     /// Writes the records of `packet`'s held superkmers, `superkmer_records` one after the other,
-    /// to its stream's superkmer file as the packet's block; stages it, then commits the stream's
-    /// staged packets in order if no other thread is: see the module's documentation.
-    pub fn stage_and_commit<'a>(
+    /// to its stream's superkmer file as the packet's block, and its queue input to its chunk's
+    /// file; if that completes the chunk, commits the stream's complete chunks in order if no
+    /// other thread is, and ends the stream after its last: see the module's documentation.
+    pub fn write_and_commit<'a>(
         &self,
-        packet: StagedPacket,
-        superkmer_records: impl Iterator<Item = &'a [u8]>,
+        packet: CutPacket,
+        superkmer_records: impl Iterator<Item = &'a [u8]> + Clone,
     ) {
         let (id, number) = (packet.packet_info.stream, packet.packet_info.packet);
         let stream = self.get_stream_or_insert(id);
-        if !packet.staging.superkmers.is_empty() {
+        if packet.queue_block.superkmer_count() > 0 {
             stream.superkmer_file.write_packet_block(
                 number,
-                packet.staging.superkmer_count(),
+                packet.queue_block.superkmer_count(),
                 superkmer_records,
             );
         }
-        {
-            let mut pending = stream.pending.lock();
-            assert!(
-                number >= pending.next_packet && !pending.staged_by_index.contains_key(&number),
-                "packet {number} of stream {id} committed twice"
-            );
-            pending.staged_by_index.insert(number, packet);
+        let chunk_complete = stream.queue_files.write_packet_block(&packet);
+        drop(packet);
+        if !chunk_complete {
+            return;
         }
+        let mut bytes = Vec::new();
         while let Some(mut queue) = stream.lz_queue.try_lock() {
-            while let Some(packet) = stream.take_next_staged_packet() {
-                queue.commit_packet(&packet);
+            while let Some(chunk) = stream.queue_files.take_next_complete_chunk() {
+                let blocks = read_chunk_blocks(&chunk, id);
+                for (at, block) in blocks.into_iter().enumerate() {
+                    let number = chunk.first_packet + at as u64;
+                    let packet = read_queue_file_packet(block, id, number, &mut bytes);
+                    queue.commit_packet(&packet);
+                }
             }
             if queue.is_ended {
-                // Every packet is cut by now, its block written before its staging.
+                // Every packet is cut by now, its superkmer block written before its queue block.
                 let files = queue.take_finished_files(stream.superkmer_file.close_file());
                 drop(queue);
                 self.finished_files.lock().push(files);
@@ -128,9 +152,8 @@ impl LzStreamRegistry {
                 return;
             }
             drop(queue);
-            // A packet staged while the queue was held, by a thread that found it held.
-            let pending = stream.pending.lock();
-            if !pending.staged_by_index.contains_key(&pending.next_packet) {
+            // A chunk completed while the queue was held, by a thread that found it held.
+            if !stream.queue_files.is_next_chunk_complete() {
                 return;
             }
         }

@@ -1,4 +1,4 @@
-//! A counted stream's held superkmers, in its superkmer file, until its pairing writes them to
+//! A counting stream's held superkmers, in its superkmer file, until its pairing writes them to
 //! their buckets with their multiplicities (see [`super::pairing`]).
 //!
 //! **The superkmer file**, `lz-superkmers.{stream}` in the bucketing's temp folder: the thread that
@@ -35,7 +35,7 @@ pub struct PacketBlockHeader {
 }
 
 /// The format information of a superkmer file: the packets of each of its stream's pairing
-/// shards.
+/// shards, as its count file has them.
 #[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SuperkmerFileFormat {
     pub packets_per_shard: u32,
@@ -62,7 +62,7 @@ pub fn append_superkmer_record(
     write_record_bytes(bytes);
 }
 
-/// A counted stream's superkmer file, made at its first block, written by the threads cutting
+/// A counting stream's superkmer file, made at its first block, written by the threads cutting
 /// its packets.
 pub struct SuperkmerFileWriter {
     folder: PathBuf,

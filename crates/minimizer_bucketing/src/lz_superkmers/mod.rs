@@ -2,10 +2,11 @@
 //! such a stream's packet is given a verdict by the margins of the packet's skipped copies (see
 //! [`lanes`] and [`margins`]). Those the copies count through their sources are dropped; those
 //! outside every source range go to their buckets at once; the others are written to their
-//! stream's superkmer file as they are cut, and staged for the packet's commit, in packet order
-//! across compute threads, to its stream's queue (see [`stream`] and [`buffer`]). Once the
-//! stream's last commit is done, its pairing writes them to their buckets with their
-//! multiplicities (see [`files`] and [`pairing`]).
+//! stream's superkmer file as they are cut, and their coordinates, with the packet's skipped
+//! copies, to the packet's queue input, which goes to its stream's queue files and is committed
+//! in packet order to its stream's queue (see [`queue`], [`queue_file`], [`stream`] and
+//! [`buffer`]). Once the stream's last commit is done, its pairing writes them to their buckets
+//! with their multiplicities (see [`files`] and [`pairing`]).
 //!
 //! Everything here is compiled once: the records are bytes, their colours encoded by the
 //! writer, which alone knows their type.
@@ -29,9 +30,11 @@ pub mod files;
 pub mod lanes;
 pub mod margins;
 pub mod pairing;
+pub mod queue;
+pub mod queue_file;
 pub mod stream;
 
-pub use buffer::StreamQueue;
+pub use buffer::{CountingParams, StreamQueue};
 pub use files::RecordHeaderDecoder;
 pub use lanes::{HeldSuperkmerLanes, PacketStaging, StagedSuperkmer};
 pub use margins::Verdict;
@@ -39,13 +42,14 @@ pub use pairing::{
     FinishedStreamFiles, PairingJob, PairingQueue, PairingScratch, pair_shard,
     split_into_pairing_jobs,
 };
-pub use stream::{LzStreamRegistry, StagedPacket};
+pub use queue::HeldSuperkmerRef;
+pub use stream::{CutPacket, LzStreamRegistry};
 
 use crate::{MinimizerBucketingExecutorFactory, NO_STREAM_BASE, PushSequenceInfo};
 use io::concurrent::temp_reads::extra_data::{SequenceExtraDataConsecutiveCompression, TempBuffer};
 
-/// Whether a superkmer of a counted stream's packet has a stream position, which only the SIMD
-/// finder gives.
+/// Whether a superkmer of a tracked packet, with holding on, is held in its stream's buffer:
+/// only one with a stream position, which only the SIMD finder gives.
 #[inline(always)]
 pub fn has_stream_base_position<S, F: MinimizerBucketingExecutorFactory>(
     info: &PushSequenceInfo<'_, S, F>,

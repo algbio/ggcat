@@ -249,6 +249,12 @@ tunables! {
     /// The packets of a counted stream paired by one pairing job: each job writes the superkmers
     /// held by this many consecutive packets of the stream to their buckets.
     pub const LZ_PAIRING_PACKETS_PER_SHARD: u64 = 128;
+    /// The packets of one chunk of a counting stream's queue files: its packets' queue inputs are
+    /// written to files by chunks of this many packets, and its queue commits a chunk whole once
+    /// each of its packets is cut, in chunk order; `always` (the largest value) commits only once
+    /// the stream ends.
+    #[min = 16]
+    pub const LZ_QUEUE_FILE_CHUNK_PACKETS: u64 = 128;
 }
 
 /// Checks that the tunables that bound one another are in order. Each listed value must be at
