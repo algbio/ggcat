@@ -95,6 +95,10 @@ lto = "off"
 # The panic hook exits the process, so unwinding is never used
 panic = "abort"
 
+# The LZ queue (lz_superkmers/queue) was designed and measured at opt-level 3.
+[profile.release.package.ggcat_minimizer_bucketing]
+opt-level = 3
+
 # lz-copyback's decoders are C libraries built from source, at the opt-level of their package
 [profile.release.package.lzcb-lzma-sys]
 opt-level = 3

@@ -44,10 +44,27 @@ pub mod arena;
 pub mod block;
 pub mod rank;
 
+#[path = "../../../../../dev/minimizer_bucketing/lz_superkmers/queue/stats.rs"]
+mod stats;
+pub use stats::QueueStats;
+
 use arena::{RunArena, RunMembers};
 use block::{PacketQueueBlock, PacketQueueBlockBuilder};
 use rank::RankBitset;
 use std::collections::VecDeque;
+
+/// How many bits of a held superkmer's reference name its bucket, and how many its local index
+/// (among the superkmers its packet held).
+pub const SUPERKMER_REF_BUCKET_BITS: u32 = 14;
+pub const SUPERKMER_REF_LOCAL_INDEX_BITS: u32 = 30;
+/// The most buckets a counting stream's superkmers can be written to.
+pub const MAX_SUPERKMER_BUCKETS: usize = 1 << SUPERKMER_REF_BUCKET_BITS;
+/// The most normal buckets a run counting LZ copies can have: with the duplicates bucket, they
+/// fit [`SUPERKMER_REF_BUCKET_BITS`].
+pub const MAX_LZ_COUNTING_BUCKETS: usize = 8192;
+const _: () = assert!(MAX_LZ_COUNTING_BUCKETS < MAX_SUPERKMER_BUCKETS);
+/// The most superkmers a packet can hold.
+pub const MAX_SUPERKMER_LOCAL_INDEX: u32 = (1 << SUPERKMER_REF_LOCAL_INDEX_BITS) - 1;
 
 /// A held superkmer as its packet cut it: its bucket, and its local index, among the superkmers
 /// its packet held, in the order they were cut, which is its place in the packet's block of its

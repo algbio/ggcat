@@ -11,8 +11,8 @@
 //! Everything here is compiled once: the records are bytes, their colours encoded by the
 //! writer, which alone knows their type.
 
-/// Whether the diagnostic counters of the pairing are kept: with `detailed-stats`, and in this
-/// crate's tests, which check them.
+/// Whether the diagnostic counters of the queues and streams are kept: with `detailed-stats`,
+/// and in this crate's tests, which check them.
 pub(crate) const STATS_ENABLED: bool = ggcat_logging::STATS || cfg!(test);
 
 /// A diagnostic counter update, run only when [`STATS_ENABLED`]: type-checked in every build, and
@@ -42,7 +42,7 @@ pub use pairing::{
     FinishedStreamFiles, PairingJob, PairingQueue, PairingScratch, pair_shard,
     split_into_pairing_jobs,
 };
-pub use queue::HeldSuperkmerRef;
+pub use queue::{HeldSuperkmerRef, MAX_LZ_COUNTING_BUCKETS, MAX_SUPERKMER_BUCKETS, QueueStats};
 pub use stream::{CutPacket, LzStreamRegistry};
 
 use crate::{MinimizerBucketingExecutorFactory, NO_STREAM_BASE, PushSequenceInfo};

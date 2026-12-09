@@ -11,10 +11,11 @@ use super::lanes::{PacketStaging, StagedSuperkmer};
 use super::margins::CopyEdges;
 use super::pairing::FinishedStreamFiles;
 use super::queue::block::{PacketQueueBlock, PacketQueueBlockBuilder};
-use super::queue::{PushedSuperkmer, Queue, SkippedCopy};
-use super::stream::CutPacket;
+use super::queue::{PushedSuperkmer, Queue, QueueStats, SkippedCopy};
+use super::stream::{CutPacket, StreamCommitTimes};
 use io::simd::{CopyDestination, LZ_STREAM_MAX_BASES};
 use std::path::PathBuf;
+use std::time::Instant;
 
 /// What a stream counting its skipped copies needs to filter its margins' superkmers: the
 /// k-mers' and the minimizers' lengths, and the first bucket past the minimizers' own, from which
@@ -33,6 +34,7 @@ pub struct PrunableQueue {
     lz_queue: Option<Queue>,
     /// Superkmers ever pushed.
     superkmers_pushed: u64,
+    pub stats: QueueStats,
 }
 
 impl PrunableQueue {
@@ -44,11 +46,22 @@ impl PrunableQueue {
         self.superkmers_pushed
     }
 
+    pub fn queue_stats(&self) -> QueueStats {
+        self.stats
+    }
+
     /// The elements the queue holds (runs of superkmers and ranges).
     pub fn queue_element_count(&self) -> usize {
         self.lz_queue
             .as_ref()
             .map_or(0, |queue| queue.elements().len())
+    }
+
+    /// The bytes the queue holds besides its elements: its run arena's capacity.
+    pub fn run_arena_capacity_bytes(&self) -> usize {
+        self.lz_queue
+            .as_ref()
+            .map_or(0, |queue| queue.arena_byte_len_and_capacity().1)
     }
 
     /// A packet of a stream counting with `counting_params` begins: its superkmers and copies
@@ -59,6 +72,7 @@ impl PrunableQueue {
             .lz_queue
             .get_or_insert_with(|| Queue::new(counting_params.k, counting_params.m));
         queue.begin_packet();
+        stat!(self.stats.packets_committed += 1);
     }
 
     /// The superkmer `superkmer` the stream wrote, in stream order.
@@ -66,18 +80,25 @@ impl PrunableQueue {
     pub fn push_superkmer(&mut self, superkmer: &PushedSuperkmer) {
         self.superkmers_pushed += 1;
         self.queue_mut().push_superkmer(superkmer);
+        stat!(self.stats.superkmers_pushed += 1);
     }
 
     /// The skipped copy `copy`, before the first superkmer at or after its skip.
     #[inline(always)]
     pub fn push_skipped_copy(&mut self, copy: &SkippedCopy) {
         self.queue_mut().push_range(copy);
+        stat!(self.stats.ranges_pushed += 1);
     }
 
     /// A packet's queue input, encoded where it was cut (see [`super::queue::block`]).
     pub fn push_block(&mut self, block: &PacketQueueBlock) {
-        self.superkmers_pushed += block.superkmer_count() as u64;
+        let superkmers = block.superkmer_count() as u64;
+        self.superkmers_pushed += superkmers;
         self.queue_mut().push_block(block);
+        stat!({
+            self.stats.superkmers_pushed += superkmers;
+            self.stats.ranges_pushed += block.range_count() as u64;
+        });
     }
 
     #[inline(always)]
@@ -87,9 +108,17 @@ impl PrunableQueue {
 
     /// The open packet ends.
     pub fn end_packet(&mut self) {
-        if let Some(queue) = &mut self.lz_queue {
-            queue.end_packet();
-        }
+        let Some(queue) = &mut self.lz_queue else {
+            return;
+        };
+        queue.end_packet();
+        stat!({
+            let elements = queue.elements().len() as u64;
+            self.stats.max_elements_at_packet_end =
+                self.stats.max_elements_at_packet_end.max(elements);
+            self.stats.max_run_arena_capacity_bytes = (self.stats.max_run_arena_capacity_bytes)
+                .max(queue.arena_byte_len_and_capacity().1 as u64);
+        });
     }
 
     /// The stream ends: the queue is dropped (no prune gives its superkmers their counts yet).
@@ -109,6 +138,8 @@ pub struct StreamQueue {
     /// Where the base range of the last packet committed ends.
     last_packet_end_base: u64,
     pub(super) is_ended: bool,
+    /// Where its commits spent their time.
+    pub(super) commit_times: StreamCommitTimes,
 }
 
 impl StreamQueue {
@@ -122,17 +153,22 @@ impl StreamQueue {
             packets_per_shard,
             last_packet_end_base: 0,
             is_ended: false,
+            commit_times: StreamCommitTimes::default(),
         }
     }
 
     /// Commits `packet`, the stream's next: its superkmers and copies to the queue; at the
     /// stream's end, the queue is dropped.
     pub fn commit_packet(&mut self, packet: &CutPacket) {
+        let started = ggcat_logging::STATS.then(Instant::now);
         self.push_packet(packet);
         if packet.packet_info.stream_end {
             self.lz_queue.drop_queue();
             self.is_ended = true;
         }
+        // No prune yet: its time is none.
+        let prune_started = ggcat_logging::STATS.then(Instant::now);
+        stat!(self.commit_times.record_commit(started, prune_started));
     }
 
     /// Once the stream ended: its files, its superkmer file `superkmer_file` (if it held any), for

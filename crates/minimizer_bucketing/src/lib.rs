@@ -19,9 +19,9 @@ use crate::deduplicator::{
     deduplicator_memory,
 };
 use crate::lz_superkmers::{
-    CountingParams, CutPacket, HeldSuperkmerLanes, LzStreamRegistry, PairingJob, PairingQueue,
-    PairingScratch, StagedSuperkmer, Verdict, decode_colors, has_stream_base_position, pair_shard,
-    split_into_pairing_jobs,
+    CountingParams, CutPacket, HeldSuperkmerLanes, LzStreamRegistry, MAX_LZ_COUNTING_BUCKETS,
+    MAX_SUPERKMER_BUCKETS, PairingJob, PairingQueue, PairingScratch, StagedSuperkmer, Verdict,
+    decode_colors, has_stream_base_position, pair_shard, split_into_pairing_jobs,
 };
 use crossbeam::channel::{Receiver, Sender};
 use crate::queue_data::MinimizerBucketingQueueData;
@@ -812,7 +812,10 @@ impl<
                 // Its held superkmers, lane after lane, in stream order: the local indices of its
                 // block, written before its queue input, so that the stream's last commit finds
                 // every block written. Committed in stream order, by chunks of packets.
-                let (staged, _dropped, _normal) = lanes.take_packet_staging();
+                let (staged, dropped, normal) = lanes.take_packet_staging();
+                if ggcat_logging::STATS {
+                    lz_streams.record_lane_verdicts(dropped, normal);
+                }
                 // Its queue input encoded here, in parallel: its commit only appends it.
                 let packet = CutPacket::cut(
                     lz.clone(),
@@ -987,6 +990,7 @@ impl<
                         lz_streams.has_no_open_streams(),
                         "streams with LZ copies left uncommitted at the end of the bucketing"
                     );
+                    lz_streams.log_summary();
                 }
                 let started = ggcat_logging::STATS.then(std::time::Instant::now);
                 // Every thread has left `execute` by now, so every dispatcher
@@ -1233,12 +1237,14 @@ impl GenericMinimizerBucketing {
 
         // Counting the skipped copies: the commits of their streams (see `lz_superkmers::stream`).
         let lz_streams = (lz_mode == LzMode::SkipAndCount).then(|| {
-            // A superkmer file's record names its bucket in 16 bits.
+            // A held superkmer's queue entry names its bucket in `SUPERKMER_REF_BUCKET_BITS`, sized
+            // for the largest bucket count this supports, its duplicates bucket included.
             assert!(
-                buckets_count.total_buckets_count <= 1 << 16,
-                "counting LZ copies supports at most {} buckets, {} asked for",
-                1 << 16,
-                buckets_count.total_buckets_count
+                buckets_count.normal_buckets_count <= MAX_LZ_COUNTING_BUCKETS
+                    && buckets_count.total_buckets_count <= MAX_LZ_COUNTING_BUCKETS + 1
+                    && buckets_count.total_buckets_count <= MAX_SUPERKMER_BUCKETS,
+                "counting LZ copies supports at most {MAX_LZ_COUNTING_BUCKETS} buckets, {} asked for",
+                buckets_count.normal_buckets_count
             );
             LzStreamRegistry::new(
                 CountingParams {

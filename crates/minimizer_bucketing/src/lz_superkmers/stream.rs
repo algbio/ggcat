@@ -18,6 +18,10 @@ use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[path = "../../../../dev/minimizer_bucketing/lz_superkmers/stream/stats.rs"]
+mod stats;
+pub(super) use stats::StreamCommitTimes;
+
 /// A packet of a counting stream as cut: its stamp, and its queue input, encoded where it was cut
 /// (see [`super::queue::block`]).
 pub struct CutPacket {
@@ -65,6 +69,7 @@ pub struct LzStreamRegistry {
     queue_file_chunk_packets: u64,
     /// The files of the streams ended, waiting for their pairing jobs.
     finished_files: Mutex<Vec<FinishedStreamFiles>>,
+    stats: stats::StreamRegistryStats,
 }
 
 impl LzStreamRegistry {
@@ -78,6 +83,7 @@ impl LzStreamRegistry {
             packets_per_shard,
             queue_file_chunk_packets: *config::LZ_QUEUE_FILE_CHUNK_PACKETS,
             finished_files: Mutex::default(),
+            stats: stats::StreamRegistryStats::default(),
         }
     }
 
@@ -136,7 +142,9 @@ impl LzStreamRegistry {
             );
         }
         let stream = self.get_stream_or_insert(id);
+        self.stats.record_packet_written(&packet);
         if packet.queue_block.superkmer_count() > 0 {
+            stat!(self.stats.record_held_bytes(superkmer_records.clone()));
             stream.superkmer_file.write_packet_block(
                 number,
                 packet.queue_block.superkmer_count(),
@@ -159,6 +167,7 @@ impl LzStreamRegistry {
                 }
             }
             if queue.is_ended {
+                stat!(self.record_ended_stream(id, &queue));
                 // Every packet is cut by now, its superkmer block written before its queue block.
                 let files = queue.take_finished_files(stream.superkmer_file.close_file());
                 drop(queue);
