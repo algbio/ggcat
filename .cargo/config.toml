@@ -2,7 +2,16 @@
 # code, as many of the pipeline's generic instantiations do. Rust gives no guarantee that distinct
 # functions have distinct addresses, so this does not change the program's behaviour; profilers
 # and backtraces can show one name for all the folded copies.
-# `--icf` is an LLD option, the default linker of this target since Rust 1.90. A RUSTFLAGS
-# environment variable replaces these flags: add `-C link-arg=-Wl,--icf=all` to it to keep them.
+# `--icf` is an LLD option, the default linker of this target since Rust 1.90.
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "link-arg=-Wl,--icf=all"]
+
+# Every x86-64 build assumes x86-64-v2 (POPCNT, SSE4.2, SSSE3: Intel since Nehalem, 2008, AMD
+# since Bulldozer, 2011). Baseline x86-64 has no POPCNT, so `count_ones` would be a software bit
+# trick: the rank bitset's masked popcount runs 32% faster with it (2.75 -> 1.87 ns).
+# Cargo joins these flags with those of the target table above.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v2"]
+
+# A RUSTFLAGS environment variable replaces all the flags in this file: add
+# `-C link-arg=-Wl,--icf=all -C target-cpu=x86-64-v2` to it to keep them.
