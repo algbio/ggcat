@@ -425,9 +425,10 @@ impl<MH: HashFunctionFactory, CX: ColorsManager> UnitigsExtenderTrait<MH, CX>
                     (self.saved_reads.len() - self.last_saved_len) as u64,
                 );
                 self.last_saved_len = self.saved_reads.len();
-                self.saved_reads.extend_from_slice(
-                    &read.get_packed_slice()[min_idx..((max_idx + self.params.k + 3) / 4)],
-                );
+                // Saved from base 0 of a byte: a read can start mid-byte, and a plain byte
+                // copy would shift it and lose its last kmers
+                read.sub_slice(min_idx * 4..max_idx + self.params.k)
+                    .copy_to_buffer(&mut self.saved_reads);
             }
         }
     }
@@ -599,3 +600,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager> UnitigsExtenderTrait<MH, CX>
 #[cfg(test)]
 #[path = "../../../../dev/assembler_kmers_merge/unitigs_extender/hashmap/canonical_color_tests.rs"]
 mod canonical_color_tests;
+
+#[cfg(test)]
+#[path = "../../../../dev/assembler_kmers_merge/unitigs_extender/hashmap/offset_read_tests.rs"]
+mod offset_read_tests;
