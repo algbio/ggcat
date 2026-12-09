@@ -1,7 +1,6 @@
-//! A stream's queue elements, as a counting packet's queue input holds them (see [`block`]):
-//! every held superkmer, and every skipped copy as a range over its source, in stream order. The
-//! queue that takes them and gives each superkmer its multiplicity comes later; for now the
-//! stream's commits only check the inputs' order (see `buffer.rs`).
+//! A stream's queue: every held superkmer, and every skipped copy as a range over its source, in
+//! stream order. The prunes that give each superkmer its multiplicity come later; for now the
+//! queue only takes the stream's pushes, and is dropped at the stream's end (see `buffer.rs`).
 //!
 //! Coordinates are k-mer coordinates, taken as each superkmer and range is pushed: a piece of
 //! stream bases `[start, end)` is `[start, end - (k - 1))`, the starts of the k-mers it holds (one
@@ -18,6 +17,8 @@
 //! last superkmers), a range's from the margins that found its edges (see `margins.rs`). An
 //! element's half bounds never change, and its neighbour may never come at all: a superkmer kept
 //! outside every source range goes to its bucket, its half with it, as no copy counts through it.
+//! Debug builds check them against the neighbours' overlap: an element overlapping the one before
+//! it is split there, both of them.
 //!
 //! A range is one element, its copy's edges (its margins were parsed: their superkmers are
 //! elements already, or come next), so that the elements come in order of start. Superkmers
@@ -27,9 +28,26 @@
 //! its gap from the one before, so that each superkmer's split flags are in its bounds, a gap
 //! left by superkmers gone to their buckets included); up to [`RUN_MAX_SUPERKMERS`] superkmers
 //! and a span of at most [`RUN_MAX_SPAN_KMERS`] k-mers, beyond which a superkmer starts a new run.
+//!
+//! Beside it, an index: one [`BinIndexEntry`] per bin of [`INDEX_BIN_KMER_LEN`] bases holding at
+//! least one element start, in bin order, pointing to the slice of the queue that covers every
+//! element starting in that bin. Empty bins have no entry: a rank bitset over the bins (`rank.rs`,
+//! one bit per bin, set when occupied) maps a bin to its entry, `index[rank(bin)]`. Elements come
+//! in order of start, so a bin's elements are consecutive in the queue: a push either extends the
+//! last entry or appends one. Every push is O(1).
+//!
+//! The stream's commits reach it as packets of superkmers and ranges (the skipped copies), each
+//! item once, in stream order (see `stream.rs`), each prune after a packet, and the last one at
+//! the stream's end.
 
 pub mod arena;
 pub mod block;
+pub mod rank;
+
+use arena::{RunArena, RunMembers};
+use block::{PacketQueueBlock, PacketQueueBlockBuilder};
+use rank::RankBitset;
+use std::collections::VecDeque;
 
 /// A held superkmer as its packet cut it: its bucket, and its local index, among the superkmers
 /// its packet held, in the order they were cut, which is its place in the packet's block of its
@@ -67,6 +85,10 @@ pub struct SkippedCopy {
 pub const RUN_MAX_SUPERKMERS: u32 = 64;
 /// A run's span (first start to last end) is at most this many k-mers (12 bits).
 pub const RUN_MAX_SPAN_KMERS: u64 = 4095;
+/// The bases of one index bin.
+pub const INDEX_BIN_KMER_LEN: u64 = 256;
+/// The most steps a range's collapse takes (see [`Queue::collapse_range_source`]).
+pub const RANGE_COLLAPSE_MAX_STEPS: usize = 32;
 
 /// A pushed element, 16 bytes: `[position, position + length)` in k-mer coordinates (see the
 /// module's documentation), a range or a run of superkmers.
@@ -102,6 +124,9 @@ const _: () = assert!(std::mem::size_of::<QueueElement>() == 16);
 /// The position's bits in `head`, then the split flags'.
 const HEAD_START_KMER_BITS: u32 = 40;
 const HEAD_START_KMER_MASK: u64 = (1 << HEAD_START_KMER_BITS) - 1;
+// The prune works in half-k-mer units, twice the positions: those of a counting stream's bases
+// fit the position's bits too.
+const _: () = assert!(2 * io::simd::LZ_STREAM_MAX_BASES <= 1 << HEAD_START_KMER_BITS);
 const HEAD_FIRST_KMER_SPLIT_BIT: u64 = 1 << 40;
 const HEAD_LAST_KMER_SPLIT_BIT: u64 = 1 << 41;
 
@@ -175,7 +200,7 @@ impl QueueElement {
 
     /// Its half-unit bounds `[2s + a, 2e - b)`: `a`, `b` its first and last k-mer split with
     /// the elements pushed before and after it, given when it was pushed (a superkmer's include
-    /// flags, a copy's margins) and never changed.
+    /// flags, a copy's margins) and never changed (see [`Queue::element_half_bounds`]).
     #[inline(always)]
     pub fn half_bounds(&self) -> (u64, u64) {
         (
@@ -207,6 +232,19 @@ impl QueueElement {
     #[inline(always)]
     pub fn end_kmer(&self) -> u64 {
         self.start_kmer() + self.kmer_len()
+    }
+
+    /// The index bin its start lies in.
+    #[inline(always)]
+    pub fn index_bin(&self) -> u64 {
+        self.start_kmer() / INDEX_BIN_KMER_LEN
+    }
+
+    /// A range's delta: its source is that many positions before it.
+    #[inline(always)]
+    pub fn source_delta(&self) -> u64 {
+        debug_assert!(self.is_range());
+        self.source_delta_or_slice_start as u64
     }
 
     /// A run's superkmers.
@@ -265,6 +303,13 @@ impl QueueElement {
             | span_kmer_len as u32;
     }
 
+    /// Moves a run's slice to `slice_start_byte` in the arena.
+    #[inline(always)]
+    fn set_arena_slice_start(&mut self, slice_start_byte: u32) {
+        debug_assert!(!self.is_range());
+        self.source_delta_or_slice_start = slice_start_byte;
+    }
+
     #[inline(always)]
     fn set_arena_slice_byte_len(&mut self, slice_byte_len: usize) {
         assert!(
@@ -288,3 +333,382 @@ impl QueueElement {
             | if last { RUN_LAST_SPLIT_AT_FIRST_BIT } else { 0 };
     }
 }
+
+/// An index entry: the queue slice `[first_element, first_element + element_count)` covering every
+/// element starting in one bin, packed in a `u64`: the start (an absolute queue index) in the low
+/// 48 bits, the length in the high 16.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BinIndexEntry(u64);
+
+impl BinIndexEntry {
+    const FIRST_ELEMENT_BITS: u32 = 48;
+    const FIRST_ELEMENT_MASK: u64 = (1 << Self::FIRST_ELEMENT_BITS) - 1;
+    pub const MAX_ELEMENT_COUNT: u64 = u16::MAX as u64;
+
+    #[inline(always)]
+    pub fn new(first_element: u64, element_count: u64) -> Self {
+        debug_assert!(
+            first_element <= Self::FIRST_ELEMENT_MASK && element_count <= Self::MAX_ELEMENT_COUNT
+        );
+        Self(first_element | element_count << Self::FIRST_ELEMENT_BITS)
+    }
+
+    /// The absolute queue index of the slice's first element.
+    #[inline(always)]
+    pub fn first_element(self) -> u64 {
+        self.0 & Self::FIRST_ELEMENT_MASK
+    }
+
+    /// The elements in the slice.
+    #[inline(always)]
+    pub fn element_count(self) -> u64 {
+        self.0 >> Self::FIRST_ELEMENT_BITS
+    }
+
+    #[inline(always)]
+    pub fn set_element_count(&mut self, element_count: u64) {
+        debug_assert!(element_count <= Self::MAX_ELEMENT_COUNT);
+        self.0 = (self.0 & Self::FIRST_ELEMENT_MASK) | element_count << Self::FIRST_ELEMENT_BITS;
+    }
+
+    /// Stretches the slice to cover the element at absolute queue index `element_index` (past its
+    /// end).
+    #[inline(always)]
+    pub fn extend_to_element(&mut self, element_index: u64) {
+        self.set_element_count(element_index - self.first_element() + 1);
+    }
+}
+
+#[derive(Clone)]
+pub struct Queue {
+    /// The pushed elements, in push order. Element `i` of the deque has absolute index
+    /// `first_element_index + i` (a compaction renumbers the elements kept from there).
+    elements: VecDeque<QueueElement>,
+    first_element_index: u64,
+    /// The ranges held.
+    range_count: u64,
+    /// Whether the last element is the last one pushed, no prune since: its split flag at its end
+    /// is then checked against the next push's overlap (debug builds).
+    is_back_just_pushed: bool,
+    /// What [`Self::push_superkmer`] and [`Self::push_range`] pushed and the queue has not taken
+    /// yet: the open run (taken at a range, a packet's edge or a prune).
+    pending: PacketQueueBlockBuilder,
+    /// The runs' superkmers.
+    run_arena: RunArena,
+    /// One entry per occupied bin, in bin order.
+    bin_index: VecDeque<BinIndexEntry>,
+    /// One bit per bin up to the last occupied one, set when occupied: a bin's entry is
+    /// `bin_index[occupied_bins.rank(bin)]`.
+    occupied_bins: RankBitset,
+}
+
+impl Queue {
+    /// An empty queue of superkmers of `k`-mers and `m`-mers.
+    pub fn new(k: usize, m: usize) -> Self {
+        Self {
+            elements: VecDeque::new(),
+            first_element_index: 0,
+            range_count: 0,
+            is_back_just_pushed: false,
+            pending: PacketQueueBlockBuilder::new(k, m),
+            run_arena: RunArena::new(k, m),
+            bin_index: VecDeque::new(),
+            occupied_bins: RankBitset::new(),
+        }
+    }
+
+    /// A packet starts: its superkmers and ranges follow.
+    #[inline(always)]
+    pub fn begin_packet(&mut self) {
+        // A run holds superkmers of one packet (their local indices are the packet's).
+        self.take_pending();
+    }
+
+    /// A superkmer, in stream order: appended to the open run if it has room left, else the first
+    /// of a new run (see [`PacketQueueBlockBuilder::push_superkmer`]). The queue takes it when the
+    /// run closes: at the next range, the packet's edge or a prune.
+    #[inline(always)]
+    pub fn push_superkmer(&mut self, superkmer: &PushedSuperkmer) {
+        self.pending.push_superkmer(superkmer);
+    }
+
+    /// Closes the open run, if any, and takes it: the next superkmer opens a new one. For a
+    /// prune.
+    pub fn close_run_for_prune(&mut self) {
+        self.take_pending();
+        self.is_back_just_pushed = false;
+    }
+
+    /// Takes what [`Self::push_superkmer`] and [`Self::push_range`] left pending, if anything.
+    #[inline(always)]
+    fn take_pending(&mut self) {
+        if !self.pending.is_empty() {
+            let block = self.pending.take_block();
+            self.push_block(&block);
+        }
+    }
+
+    /// A packet's queue input, or part of it, in stream order after everything pushed (see
+    /// [`block`]): its arena bytes appended to the arena, its runs' slices moved by as much, its
+    /// ranges collapsed ([`Self::collapse_range_source`]) and pushed one by one, each after the
+    /// block's elements before it.
+    pub fn push_block(&mut self, block: &PacketQueueBlock) {
+        debug_assert!(
+            self.pending.is_empty(),
+            "a block pushed with superkmers pending"
+        );
+        let base = u32::try_from(self.run_arena.append_bytes(&block.arena_bytes))
+            .expect("a run arena past 4 GiB");
+        for &element in &block.elements {
+            if element.is_range() {
+                self.push_collapsed_range(element);
+            } else {
+                let mut run = element;
+                run.set_arena_slice_start(run.arena_slice().0 + base);
+                self.push_element(run);
+            }
+        }
+    }
+
+    /// The superkmers of `run` (a run element), decoded from the arena.
+    pub fn run_members(&self, run: &QueueElement) -> RunMembers<'_> {
+        let (offset, _) = run.arena_slice();
+        self.run_arena
+            .run_members(offset, run.superkmer_count() as usize, run.half_bounds().0)
+    }
+
+    /// Whether the next superkmer pushed could reallocate the run arena.
+    #[inline(always)]
+    pub fn arena_next_push_may_grow(&self) -> bool {
+        self.run_arena.next_push_may_grow()
+    }
+
+    /// The arena's bytes used and reserved.
+    pub fn arena_byte_len_and_capacity(&self) -> (usize, usize) {
+        (self.run_arena.byte_len(), self.run_arena.byte_capacity())
+    }
+
+    /// A range: the copy's destination repeats its source, `copy.delta` bases back. Pushed before
+    /// the first superkmer starting at or after its skip: every superkmer of its source was pushed
+    /// already. Its element is the part counted through the source, between the copy's edges
+    /// (`copy.edges`, in its margins, see `margins.rs`): the margins' superkmers there were left
+    /// out at staging, and the destination's own superkmers before (after) the edges come as
+    /// pushes, the one ending on the split k-mer at the first
+    /// edge overlapping the range by one position at most (the mirror at the last). Taken in
+    /// k-mer coordinates: its end is the last edge minus `k - 1`.
+    ///
+    /// Its half bounds come with it, as the margins found them (`copy.split`).
+    ///
+    /// Collapsed first (see [`Self::collapse_range_source`]): while its source lies inside one
+    /// range, in half units, it points that range's source instead, the same bases.
+    #[inline(always)]
+    pub fn push_range(&mut self, copy: &SkippedCopy) {
+        self.pending.push_range(copy);
+        self.take_pending();
+    }
+
+    /// Pushes `range`, raw (its copy's delta), collapsed first.
+    #[inline(always)]
+    fn push_collapsed_range(&mut self, mut range: QueueElement) {
+        let delta = self.collapse_range_source(
+            range.half_bounds(),
+            range.source_delta(),
+            RANGE_COLLAPSE_MAX_STEPS,
+        );
+        range.source_delta_or_slice_start = delta as u32;
+        self.push_element(range);
+        self.range_count += 1;
+    }
+
+    /// The ranges held.
+    pub fn range_count(&self) -> u64 {
+        self.range_count
+    }
+
+    /// The collapse of a range of half bounds `[start, end)` (see [`QueueElement::half_bounds`])
+    /// whose source is `delta` bases back: the element holding the source's first k-mer is looked
+    /// up (as [`Self::last_place_starting_at_or_before`] takes it, the last one starting at or
+    /// before it); if it is a range holding the whole source, in half units, the source's bases are
+    /// those of that range's source, its delta further back, and the range points there instead;
+    /// and again, at most `max_steps` times. The range repeats the same bases, only from further
+    /// back. Returns the delta found. Only elements before the range's start are read: those of its
+    /// source, their half bounds final.
+    ///
+    /// In half units, as the prune passes requests on: a range owning both halves of a k-mer
+    /// cannot step into one owning only one of them, whose other half another element holds
+    /// (whole superkmers around it would be counted).
+    pub fn collapse_range_source(
+        &self,
+        half_bounds: (u64, u64),
+        mut source_delta: u64,
+        max_steps: usize,
+    ) -> u64 {
+        let (start, end) = half_bounds;
+        for _ in 0..max_steps {
+            let (from, to) = (start - 2 * source_delta, end - 2 * source_delta);
+            let kmer = from / 2;
+            // The element holding the source's first k-mer: none (a gap) or a run ends it.
+            let at = match self.last_place_starting_at_or_before(kmer) {
+                Some(at) if kmer < self.elements[at].end_kmer() => at,
+                _ => break,
+            };
+            let element = &self.elements[at];
+            if !element.is_range() {
+                break;
+            }
+            // The range must hold the whole source, and in half units: its first (last) k-mer
+            // may be split with the element before (after) it, whose half the source cannot take.
+            let (half_start, half_end) = element.half_bounds();
+            if to > 2 * element.end_kmer() || from < half_start || to > half_end {
+                break;
+            }
+            // Elements keep 32-bit deltas.
+            let next = source_delta + element.source_delta();
+            if next > u32::MAX as u64 {
+                break;
+            }
+            source_delta = next;
+        }
+        source_delta
+    }
+
+    /// A packet ends.
+    #[inline(always)]
+    pub fn end_packet(&mut self) {
+        self.take_pending();
+    }
+
+    /// Appends a new element and indexes it under its start's bin: elements come in order of
+    /// start, so its bin is the last occupied one (its entry extended to it) or a later one (a
+    /// new entry, and the bins up to it appended: zeros, then its one).
+    #[inline(always)]
+    fn push_element(&mut self, element: QueueElement) {
+        let at = self.first_element_index + self.elements.len() as u64;
+        // Its split flags came with it: sharing a k-mer with the element before it (whose end is
+        // final: an open run closes first) only if it is split at its first end, and that one at
+        // its last, the last pushed (a prune may have removed the one pushed before). Not the
+        // converse: the superkmer holding the other half may have gone to its bucket.
+        if cfg!(debug_assertions)
+            && let Some(previous) = self.elements.back()
+            && previous.end_kmer() > element.start_kmer()
+        {
+            debug_assert!(
+                element.start_split_post_delta & HEAD_FIRST_KMER_SPLIT_BIT != 0,
+                "{element:?} after {previous:?}: split flag at its first end"
+            );
+            debug_assert!(
+                !self.is_back_just_pushed
+                    || previous.start_split_post_delta & HEAD_LAST_KMER_SPLIT_BIT != 0,
+                "{previous:?} before {element:?}: split flag at its last end"
+            );
+        }
+        self.is_back_just_pushed = true;
+        self.elements.push_back(element);
+        self.index_element(at, element);
+    }
+
+    /// Indexes `element`, of absolute index `element_index`, past the elements indexed (see
+    /// [`Self::push_element`]).
+    #[inline(always)]
+    fn index_element(&mut self, element_index: u64, element: QueueElement) {
+        let bin = element.index_bin();
+        if bin + 1 == self.occupied_bins.len() {
+            self.bin_index
+                .back_mut()
+                .expect("the last bin's entry")
+                .extend_to_element(element_index);
+        } else {
+            debug_assert!(
+                bin >= self.occupied_bins.len(),
+                "an element starting before the last one"
+            );
+            self.bin_index
+                .push_back(BinIndexEntry::new(element_index, 1));
+            self.occupied_bins
+                .push_zeros(bin - self.occupied_bins.len());
+            self.occupied_bins.push_one();
+        }
+    }
+
+    /// The bucket of stream position `kmer`: the entry of the last occupied bin at or before
+    /// its bin (its elements are the first that may hold the position), if any.
+    #[inline(always)]
+    pub fn last_bin_entry_at_or_before(&self, kmer: u64) -> Option<BinIndexEntry> {
+        let bin = kmer / INDEX_BIN_KMER_LEN;
+        let occupied = self
+            .occupied_bins
+            .rank((bin + 1).min(self.occupied_bins.len()));
+        occupied
+            .checked_sub(1)
+            .map(|at| self.bin_index[at as usize])
+    }
+
+    /// The place (in `elements`) of the last element starting at or before stream position
+    /// `kmer`, if any. The bucket of `kmer` is the last occupied bin at or before its
+    /// bin; from its slice's last element, the search steps back to the last element starting at
+    /// or before `kmer`: only the bucket of `kmer`'s own bin can hold elements starting
+    /// after it, so at most the slice and one element before it. Elements after the slice start
+    /// in later bins: no forward search.
+    #[inline(always)]
+    pub fn last_place_starting_at_or_before(&self, kmer: u64) -> Option<usize> {
+        let entry = self.last_bin_entry_at_or_before(kmer)?;
+        let mut at =
+            (entry.first_element() + entry.element_count() - 1 - self.first_element_index) as usize;
+        while self.elements[at].start_kmer() > kmer {
+            at = at.checked_sub(1)?;
+        }
+        Some(at)
+    }
+
+    /// The element containing stream position `kmer`, with its absolute index; `None` if no
+    /// element holds it (the elements leave gaps). Where two elements overlap (adjacent superkmer
+    /// elements share up to a k-mer), the later one is returned: the last element starting at or
+    /// before `kmer` holds it if `kmer` is below its end; if not, no element does (an
+    /// element never ends before the one before it: an overlap is partial).
+    #[inline(always)]
+    pub fn element_at_kmer(&self, kmer: u64) -> Option<(u64, &QueueElement)> {
+        let at = self.last_place_starting_at_or_before(kmer)?;
+        let element = &self.elements[at];
+        (kmer < element.end_kmer()).then_some((self.first_element_index + at as u64, element))
+    }
+
+    /// The index entry of `bin`: the queue slice of the elements starting in it, if any.
+    #[inline(always)]
+    pub fn bin_index_entry(&self, bin: u64) -> Option<BinIndexEntry> {
+        (bin < self.occupied_bins.len() && self.occupied_bins.get(bin))
+            .then(|| self.bin_index[self.occupied_bins.rank(bin) as usize])
+    }
+
+    /// The bitset of the occupied bins.
+    pub fn occupied_bins(&self) -> &RankBitset {
+        &self.occupied_bins
+    }
+
+    /// The elements held, and the absolute index of the first.
+    pub fn elements(&self) -> &VecDeque<QueueElement> {
+        &self.elements
+    }
+
+    pub fn first_element_index(&self) -> u64 {
+        self.first_element_index
+    }
+
+    /// Whether superkmers or ranges are pending (pushed, not taken yet).
+    pub fn has_open_run(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// The index: one entry per occupied bin, in bin order.
+    pub fn bin_index(&self) -> &VecDeque<BinIndexEntry> {
+        &self.bin_index
+    }
+
+    /// How many superkmers the last element joins (0 if it is a range, or there is none).
+    pub fn open_run_superkmer_count(&self) -> u32 {
+        self.pending.open_run_superkmer_count()
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../../../dev/minimizer_bucketing/lz_superkmers/queue/tests.rs"]
+mod tests;

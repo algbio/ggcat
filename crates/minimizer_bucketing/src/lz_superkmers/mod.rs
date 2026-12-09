@@ -34,7 +34,7 @@ pub mod queue;
 pub mod queue_file;
 pub mod stream;
 
-pub use buffer::{CountingParams, StreamQueue};
+pub use buffer::{CountingParams, PrunableQueue, StreamQueue};
 pub use files::RecordHeaderDecoder;
 pub use lanes::{HeldSuperkmerLanes, PacketStaging, StagedSuperkmer};
 pub use margins::Verdict;

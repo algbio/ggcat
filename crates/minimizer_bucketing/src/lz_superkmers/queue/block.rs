@@ -231,7 +231,7 @@ impl PacketQueueBlockBuilder {
             } else {
                 // A gap before it: the superkmers between went to their buckets.
                 self.arena
-                    .push_superkmer(Some(open.last_half_end), half, false);
+                    .push_superkmer(Some(open.last_half_end), half);
             }
             open.last_edge_split_flag = one_kmer && split.0;
             open.is_last_kmer_split = split.1;
@@ -243,7 +243,7 @@ impl PacketQueueBlockBuilder {
         self.close_open_run();
         let slice_start = self.arena.byte_len();
         let written = self.arena.push_first_local_index(superkmer.local_index)
-            + self.arena.push_superkmer(None, half, false);
+            + self.arena.push_superkmer(None, half);
         let edge_flags = (one_kmer && split.1, one_kmer && split.0);
         self.elements.push(
             QueueElement::new_run(start, len, slice_start, written, edge_flags)

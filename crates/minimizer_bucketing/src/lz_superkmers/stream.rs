@@ -94,7 +94,11 @@ impl LzStreamRegistry {
         (streams.entry(stream_id))
             .or_insert_with(|| {
                 Arc::new(CountingStream {
-                    lz_queue: Mutex::new(StreamQueue::new(stream_id, self.packets_per_shard)),
+                    lz_queue: Mutex::new(StreamQueue::new(
+                        stream_id,
+                        self.counting_params,
+                        self.packets_per_shard,
+                    )),
                     superkmer_file: SuperkmerFileWriter::new(
                         &self.folder,
                         stream_id,
