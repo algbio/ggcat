@@ -27,6 +27,8 @@ use super::{GlobalExtenderParams, UnitigExtensionColorsData, UnitigsExtenderTrai
 
 pub struct HashMapUnitigsExtender<MH: HashFunctionFactory, CX: ColorsManager> {
     params: GlobalExtenderParams,
+    /// The k-mer hash's configuration for `params.k`.
+    hash_config: MH::HashConfig,
     rhash_map:
         FxHashMap<MH::HashTypeUnextendable, MapEntry<color_types::HashMapTempColorIndex<CX>>>,
     saved_reads: Vec<u8>,
@@ -85,7 +87,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager> HashMapUnitigsExtender<MH, CX> 
 
                 let cread_bases = MH::invert(*hash);
                 let cread = CompressedRead::new_from_compressed(cread_bases.as_ref(), k);
-                let hash = MH::new(cread, k).iter().next().unwrap();
+                let hash = MH::new(cread, self.hash_config).iter().next().unwrap();
 
                 callback(hash, cread, rhentry);
             }
@@ -110,7 +112,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager> HashMapUnitigsExtender<MH, CX> 
                         0,
                         (read_end - read_start) * 4,
                     ),
-                    k,
+                    self.hash_config,
                 );
 
                 for (base_index, hash) in hashes_iter.iter_enumerate() {
@@ -156,13 +158,13 @@ impl<MH: HashFunctionFactory, CX: ColorsManager> HashMapUnitigsExtender<MH, CX> 
         output: &mut Vec<u8>,
         compute_hash_fw: fn(
             hash: MH::HashTypeExtendable,
-            kmer_length: usize,
+            config: MH::HashConfig,
             out_b: u8,
             in_b: u8,
         ) -> MH::HashTypeExtendable,
         compute_hash_bw: fn(
             hash: MH::HashTypeExtendable,
-            kmer_length: usize,
+            config: MH::HashConfig,
             out_b: u8,
             in_b: u8,
         ) -> MH::HashTypeExtendable,
@@ -186,7 +188,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager> HashMapUnitigsExtender<MH, CX> 
             for idx in 0..4 {
                 let new_hash = compute_hash_fw(
                     current_hash,
-                    self.params.k,
+                    self.hash_config,
                     Utils::compress_base(output[output.len() - self.params.k]),
                     idx,
                 );
@@ -229,7 +231,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager> HashMapUnitigsExtender<MH, CX> 
                     let mut ocount = 0;
                     let new_hash = temp_data.0;
                     for idx in 0..4 {
-                        let bw_hash = compute_hash_bw(new_hash, self.params.k, temp_data.1, idx);
+                        let bw_hash = compute_hash_bw(new_hash, self.hash_config, temp_data.1, idx);
                         if let Some(hash) = self.rhash_map.get(&bw_hash.to_unextendable()) {
                             if hash.get_kmer_multiplicity() >= self.params.min_multiplicity {
                                 if ocount > 0 {
@@ -294,6 +296,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager> UnitigsExtenderTrait<MH, CX>
     fn new(params: &GlobalExtenderParams) -> Self {
         Self {
             params: *params,
+            hash_config: MH::hash_config(params.k),
             rhash_map: FxHashMap::with_capacity_and_hasher(4096, FxBuildHasher),
             saved_reads: vec![],
             encoded_saved_reads_indexes: vec![],
@@ -355,7 +358,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager> UnitigsExtenderTrait<MH, CX>
     ) {
         let read = sequence.read;
 
-        let hashes = MH::new(read, self.params.k);
+        let hashes = MH::new(read, self.hash_config);
 
         self.kmers_count += (read.bases_count() - self.params.k + 1) as u64;
 

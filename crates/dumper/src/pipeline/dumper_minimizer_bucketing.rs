@@ -5,7 +5,6 @@ use colors::colors_manager::{
     ColorsManager, MinimizerBucketingSeqColorData, MinimizerBucketingSeqColorDataIterable,
 };
 use colors::parsers::{SequenceIdent, SingleSequenceInfo};
-use config::BucketIndexType;
 use hashes::HashableSequence;
 use io::compressed_read::CompressedRead;
 use io::concurrent::temp_reads::extra_data::{
@@ -15,7 +14,6 @@ use io::concurrent::temp_reads::extra_data::{
 use io::sequences_stream::SequenceInfo;
 use io::sequences_stream::file::FileSequencesStream;
 use io::simd::LzMode;
-use minimizer_bucketing::resplit_bucket::RewriteBucketCompute;
 use minimizer_bucketing::{
     GenericMinimizerBucketing, MinimizerBucketingCommonData, MinimizerBucketingExecutor,
     MinimizerBucketingExecutorFactory, MinimizerInputSequence,
@@ -160,26 +158,6 @@ pub struct DumperMinimizerBucketingExecutor<CX: ColorsManager> {
     _phantom: PhantomData<CX>,
 }
 
-pub struct RewriteBucketComputeDumper;
-
-impl RewriteBucketCompute for RewriteBucketComputeDumper {
-    fn get_rewrite_bucket<C>(
-        _k: usize,
-        _m: usize,
-        _seq_data: &(
-            u8,
-            u8,
-            C,
-            io::compressed_read::CompressedRead,
-            config::MultiplicityCounterType,
-        ),
-        _used_hash_bits: usize,
-        _bucket_bits_count: usize,
-    ) -> BucketIndexType {
-        unimplemented!()
-    }
-}
-
 pub struct DumperMinimizerBucketingExecutorFactory<CX: ColorsManager>(PhantomData<CX>);
 
 impl<CX: ColorsManager> MinimizerBucketingExecutorFactory
@@ -189,8 +167,6 @@ impl<CX: ColorsManager> MinimizerBucketingExecutorFactory
     type ReadExtraData = DumperKmersReferenceData<SingleKmerColorDataType<CX>>;
     type PreprocessInfo = ReadTypeBuffered<CX>;
     type StreamInfo = ();
-
-    type RewriteBucketCompute = RewriteBucketComputeDumper;
 
     type FlagsCount = typenum::U0;
 

@@ -45,7 +45,6 @@ fn hashmap_assembly_unions_ranges_with_shared_color_entries() {
     type H = CanonicalSeqHashFactory;
     type C = ColorBundleMultifileBuilding;
     type M = MultipleColorsManager;
-    H::initialize(15);
     let mut seed = 811u64;
     let sequence: Vec<_> = (0..300)
         .map(|_| {

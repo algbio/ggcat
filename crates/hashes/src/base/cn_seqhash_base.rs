@@ -18,9 +18,21 @@ fn get_mask(k: usize) -> HashIntegerType {
     HashIntegerType::MAX >> ((((size_of::<HashIntegerType>() * 4) - k) * 2) as HashIntegerType)
 }
 
+/// See [`HashFunctionFactory::HashConfig`]: `k - 1`, and the masks of `k` and `k - 1` bases.
+#[derive(Copy, Clone, Debug)]
+pub struct CanonicalSeqHashConfig {
+    k_minus1: usize,
+    mask: HashIntegerType,
+    mask_minus1: HashIntegerType,
+}
+
 impl<N: HashableSequence> CanonicalSeqHashIterator<N> {
-    pub fn new(seq: N, k: usize) -> Result<CanonicalSeqHashIterator<N>, &'static str> {
-        if k > seq.bases_count() || k > (size_of::<HashIntegerType>() * 4) {
+    pub fn new(
+        seq: N,
+        config: CanonicalSeqHashConfig,
+    ) -> Result<CanonicalSeqHashIterator<N>, &'static str> {
+        let k = config.k_minus1 + 1;
+        if k > seq.bases_count() {
             return Err("K out of range!");
         }
 
@@ -39,7 +51,7 @@ impl<N: HashableSequence> CanonicalSeqHashIterator<N> {
             bw = (bw << 2) | xrc(base as HashIntegerType);
         }
 
-        let mask = get_mask(k);
+        let mask = config.mask;
 
         Ok(CanonicalSeqHashIterator {
             seq,
@@ -130,10 +142,22 @@ impl HashFunctionFactory for CanonicalSeqHashFactory {
     const NULL_BASE: u8 = 0;
     const USABLE_HASH_BITS: usize = size_of::<Self::HashTypeUnextendable>() * 8;
 
-    fn initialize(_k: usize) {}
+    type HashConfig = CanonicalSeqHashConfig;
 
-    fn new<N: HashableSequence>(seq: N, k: usize) -> Self::HashIterator<N> {
-        CanonicalSeqHashIterator::new(seq, k).unwrap()
+    fn hash_config(k: usize) -> Self::HashConfig {
+        assert!(
+            k >= 1 && k <= size_of::<HashIntegerType>() * 4,
+            "k {k} out of range for this hash"
+        );
+        CanonicalSeqHashConfig {
+            k_minus1: k - 1,
+            mask: get_mask(k),
+            mask_minus1: if k >= 2 { get_mask(k - 1) } else { 0 },
+        }
+    }
+
+    fn new<N: HashableSequence>(seq: N, config: Self::HashConfig) -> Self::HashIterator<N> {
+        CanonicalSeqHashIterator::new(seq, config).unwrap()
     }
 
     #[inline(always)]
@@ -164,7 +188,7 @@ impl HashFunctionFactory for CanonicalSeqHashFactory {
 
     fn manual_roll_forward(
         hash: Self::HashTypeExtendable,
-        k: usize,
+        config: Self::HashConfig,
         _out_base: u8,
         in_base: u8,
     ) -> Self::HashTypeExtendable {
@@ -172,16 +196,15 @@ impl HashFunctionFactory for CanonicalSeqHashFactory {
         // K = 2
         // 00AABB => roll CC
         // 00CCAA
-        let mask = get_mask(k);
         ExtCanonicalSeqHash(
-            (hash.0 >> 2) | ((in_base as HashIntegerType) << ((k - 1) * 2)),
-            ((hash.1 << 2) | (xrc(in_base as HashIntegerType))) & mask,
+            (hash.0 >> 2) | ((in_base as HashIntegerType) << (config.k_minus1 * 2)),
+            ((hash.1 << 2) | (xrc(in_base as HashIntegerType))) & config.mask,
         )
     }
 
     fn manual_roll_reverse(
         hash: Self::HashTypeExtendable,
-        k: usize,
+        config: Self::HashConfig,
         _out_base: u8,
         in_base: u8,
     ) -> Self::HashTypeExtendable {
@@ -190,35 +213,32 @@ impl HashFunctionFactory for CanonicalSeqHashFactory {
         // 00AABB => roll rev CC
         // 00BBCC
 
-        let mask = get_mask(k);
         ExtCanonicalSeqHash(
-            ((hash.0 << 2) | (in_base as HashIntegerType)) & mask,
-            (hash.1 >> 2) | (xrc(in_base as HashIntegerType) << ((k - 1) * 2)),
+            ((hash.0 << 2) | (in_base as HashIntegerType)) & config.mask,
+            (hash.1 >> 2) | (xrc(in_base as HashIntegerType) << (config.k_minus1 * 2)),
         )
     }
 
     fn manual_remove_only_forward(
         hash: Self::HashTypeExtendable,
-        k: usize,
+        config: Self::HashConfig,
         _out_base: u8,
     ) -> Self::HashTypeExtendable {
         // K = 2
         // 00AABB => roll
         // 0000AA
-        let mask = get_mask(k - 1);
-        ExtCanonicalSeqHash(hash.0 >> 2, hash.1 & mask)
+        ExtCanonicalSeqHash(hash.0 >> 2, hash.1 & config.mask_minus1)
     }
 
     fn manual_remove_only_reverse(
         hash: Self::HashTypeExtendable,
-        k: usize,
+        config: Self::HashConfig,
         _out_base: u8,
     ) -> Self::HashTypeExtendable {
         // K = 2
         // 00AABB => roll rev
         // 0000BB
-        let mask = get_mask(k - 1);
-        ExtCanonicalSeqHash(hash.0 & mask, hash.1 >> 2)
+        ExtCanonicalSeqHash(hash.0 & config.mask_minus1, hash.1 >> 2)
     }
 
     const INVERTIBLE: bool = true;

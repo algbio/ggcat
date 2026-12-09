@@ -28,8 +28,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use utils::dna_sequence::{DnaSequence, DnaSequencesFileType};
 
-use super::parallel_kmers_query::RewriteBucketComputeQuery;
-
 #[derive(Copy, Clone, Debug, Ord, PartialOrd, Eq, PartialEq)]
 pub enum FileType {
     Graph,
@@ -75,6 +73,8 @@ pub struct QuerierMinimizerBucketingExecutor<CX: ColorsManager> {
     /// in use.
     buffer_minimizers: Option<BufferMinimizers>,
     global_data: Arc<MinimizerBucketingCommonData<QuerierMinimizerBucketingGlobalData>>,
+    /// The minimizer hash's configuration for m-mers.
+    minimizer_hash_config: <MNHFactory as HashFunctionFactory>::HashConfig,
     _phantom: PhantomData<CX>,
 }
 
@@ -130,8 +130,6 @@ impl<CX: ColorsManager> MinimizerBucketingExecutorFactory
     type PreprocessInfo = ReadTypeBuffered<CX>;
     type StreamInfo = FileType;
 
-    type RewriteBucketCompute = RewriteBucketComputeQuery;
-
     type FlagsCount = typenum::U0;
 
     type ExecutorType = QuerierMinimizerBucketingExecutor<CX>;
@@ -151,6 +149,7 @@ impl<CX: ColorsManager> MinimizerBucketingExecutorFactory
                 HashKernel::detect(),
             )),
             global_data: global_data.clone(),
+            minimizer_hash_config: MNHFactory::hash_config(global_data.m),
             _phantom: PhantomData,
         }
     }
@@ -248,7 +247,7 @@ impl<CX: ColorsManager> MinimizerBucketingExecutor<QuerierMinimizerBucketingExec
         second_bits: usize,
         mut push_sequence: F,
     ) {
-        let hashes = MNHFactory::new(sequence, self.global_data.m);
+        let hashes = MNHFactory::new(sequence, self.minimizer_hash_config);
         let mut last_index = 0;
 
         self.minimizer_queue.get_minimizer_splits::<_, false>(

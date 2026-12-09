@@ -71,7 +71,16 @@ impl<X: Clone + Copy + Default + Debug + PartialEq> BatchMinQueue<X> {
         mut minimizers_callback: impl FnMut((u64, X), usize),
         mut minimizers_flush: impl FnMut(bool),
     ) {
-        let mut size = iter.len() - skip_ending_count;
+        // Windows of one item have no batch before them: backward.len() - 1 below would wrap and
+        // index far out of bounds.
+        assert!(
+            self.size >= 2,
+            "BatchMinQueue needs windows of at least 2 items"
+        );
+        // Fewer items than skipped: no window (the subtraction would wrap).
+        let Some(mut size) = iter.len().checked_sub(skip_ending_count) else {
+            return;
+        };
         if size < self.backward.len() {
             return;
         }

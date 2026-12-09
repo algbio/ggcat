@@ -1,6 +1,6 @@
 use crate::{
     ExtendableHashTraitType, HashFunction, HashFunctionFactory, HashableSequence,
-    RMMULT_CACHE_SIZE, init_rmmult,
+    rabin_karp_rmmult,
 };
 use config::BucketIndexType;
 use dynamic_dispatch::dynamic_dispatch;
@@ -37,7 +37,14 @@ pub struct ForwardRabinKarpHashIterator<N: HashableSequence> {
 }
 
 impl<N: HashableSequence> ForwardRabinKarpHashIterator<N> {
-    pub fn new(seq: N, k: usize) -> Result<ForwardRabinKarpHashIterator<N>, &'static str> {
+    pub fn new(
+        seq: N,
+        config: ForwardRabinKarpHashConfig,
+    ) -> Result<ForwardRabinKarpHashIterator<N>, &'static str> {
+        let k = config.k_minus1 + 1;
+        if k > seq.bases_count() {
+            return Err("K out of range!");
+        }
         let mut fh = 0 as HashIntegerType;
         for i in 0..(k - 1) {
             fh = fh
@@ -45,7 +52,7 @@ impl<N: HashableSequence> ForwardRabinKarpHashIterator<N> {
                 .wrapping_add(fwd_l(unsafe { seq.get_unchecked_cbase(i) }));
         }
 
-        let rmmult = get_rmmult(k) as HashIntegerType;
+        let rmmult = config.rmmult;
 
         Ok(ForwardRabinKarpHashIterator {
             seq,
@@ -120,10 +127,12 @@ impl ExtendableHashTraitType for ExtForwardRabinKarpHash {
     }
 }
 
-static mut RMMULT_CACHE: [u128; RMMULT_CACHE_SIZE] = [0; RMMULT_CACHE_SIZE];
-#[inline(always)]
-fn get_rmmult(k: usize) -> u128 {
-    unsafe { RMMULT_CACHE[k % RMMULT_CACHE_SIZE] }
+/// See [`HashFunctionFactory::HashConfig`]: `k - 1`, and `MULTIPLIER` to the power `k - 1`, the
+/// factor of a k-mer's first base that rolling removes.
+#[derive(Copy, Clone, Debug)]
+pub struct ForwardRabinKarpHashConfig {
+    k_minus1: usize,
+    rmmult: HashIntegerType,
 }
 
 #[dynamic_dispatch]
@@ -141,14 +150,18 @@ impl HashFunctionFactory for ForwardRabinKarpHashFactory {
     const NULL_BASE: u8 = 0;
     const USABLE_HASH_BITS: usize = size_of::<Self::HashTypeUnextendable>() * 8 - 1; // -1 because the hash is always odd
 
-    fn initialize(k: usize) {
-        unsafe {
-            RMMULT_CACHE = init_rmmult(k, MULTIPLIER as u128);
+    type HashConfig = ForwardRabinKarpHashConfig;
+
+    fn hash_config(k: usize) -> Self::HashConfig {
+        assert!(k >= 1, "k {k} out of range for this hash");
+        ForwardRabinKarpHashConfig {
+            k_minus1: k - 1,
+            rmmult: rabin_karp_rmmult(k, MULTIPLIER as u128) as HashIntegerType,
         }
     }
 
-    fn new<N: HashableSequence>(seq: N, k: usize) -> Self::HashIterator<N> {
-        ForwardRabinKarpHashIterator::new(seq, k).unwrap()
+    fn new<N: HashableSequence>(seq: N, config: Self::HashConfig) -> Self::HashIterator<N> {
+        ForwardRabinKarpHashIterator::new(seq, config).unwrap()
     }
 
     #[inline(always)]
@@ -175,7 +188,7 @@ impl HashFunctionFactory for ForwardRabinKarpHashFactory {
 
     fn manual_roll_forward(
         hash: Self::HashTypeExtendable,
-        k: usize,
+        config: Self::HashConfig,
         out_base: u8,
         in_base: u8,
     ) -> Self::HashTypeExtendable {
@@ -183,7 +196,7 @@ impl HashFunctionFactory for ForwardRabinKarpHashFactory {
         // K = 2
         // 00AABB => roll CC
         // 00BBCC
-        let rmmult = get_rmmult(k) as HashIntegerType;
+        let rmmult = config.rmmult;
         ExtForwardRabinKarpHash(
             (hash.0.wrapping_sub(fwd_l(out_base).wrapping_mul(rmmult)))
                 .wrapping_mul(MULTIPLIER)
@@ -193,7 +206,7 @@ impl HashFunctionFactory for ForwardRabinKarpHashFactory {
 
     fn manual_roll_reverse(
         hash: Self::HashTypeExtendable,
-        k: usize,
+        config: Self::HashConfig,
         out_base: u8,
         in_base: u8,
     ) -> Self::HashTypeExtendable {
@@ -201,7 +214,7 @@ impl HashFunctionFactory for ForwardRabinKarpHashFactory {
         // K = 2
         // 00AABB => roll rev CC
         // 00CCAA
-        let rmmult = get_rmmult(k) as HashIntegerType;
+        let rmmult = config.rmmult;
 
         ExtForwardRabinKarpHash(
             (hash.0.wrapping_sub(fwd_l(out_base)))
@@ -212,20 +225,20 @@ impl HashFunctionFactory for ForwardRabinKarpHashFactory {
 
     fn manual_remove_only_forward(
         hash: Self::HashTypeExtendable,
-        k: usize,
+        config: Self::HashConfig,
         out_base: u8,
     ) -> Self::HashTypeExtendable {
         // K = 2
         // 00AABB => roll
         // 0000BB
-        let rmmult = get_rmmult(k) as HashIntegerType;
+        let rmmult = config.rmmult;
 
         ExtForwardRabinKarpHash(hash.0.wrapping_sub(rmmult.wrapping_mul(fwd_l(out_base))))
     }
 
     fn manual_remove_only_reverse(
         hash: Self::HashTypeExtendable,
-        _k: usize,
+        _config: Self::HashConfig,
         out_base: u8,
     ) -> Self::HashTypeExtendable {
         // K = 2

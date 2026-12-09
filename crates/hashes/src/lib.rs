@@ -80,8 +80,18 @@ pub trait HashFunctionFactory: Sized + Clone + Debug + Send + Sync + 'static {
     const NULL_BASE: u8;
     const USABLE_HASH_BITS: usize;
 
-    fn initialize(k: usize);
-    fn new<N: HashableSequence>(seq: N, k: usize) -> Self::HashIterator<N>;
+    /// What hashing k-mers of one length needs, computed once per length by
+    /// [`Self::hash_config`]: kept next to `k` by whoever hashes, and given to every constructor
+    /// and manual roll. Opaque: its content is the factory's own (a shift, masks, a multiplier).
+    type HashConfig: Copy + Debug + Send + Sync + 'static;
+
+    /// The configuration for k-mers of `k` bases. Pure (no global state): call it once per
+    /// length in use (e.g. `k` and `k - 1`) and keep the result. Panics if the factory cannot
+    /// hash k-mers of that length.
+    fn hash_config(k: usize) -> Self::HashConfig;
+
+    /// The hashes of the k-mers of `seq`, k-mers of the length `config` was made for.
+    fn new<N: HashableSequence>(seq: N, config: Self::HashConfig) -> Self::HashIterator<N>;
 
     fn can_get_bucket(used_bits: usize, requested_bits: usize) -> bool {
         Self::USABLE_HASH_BITS >= (used_bits + requested_bits)
@@ -99,29 +109,37 @@ pub trait HashFunctionFactory: Sized + Clone + Debug + Send + Sync + 'static {
 
     fn debug_eq_to_u128(hash: Self::HashTypeUnextendable, value: u128) -> bool;
 
+    // The manual operations take the configuration of the k-mer `hash` is of, even those that
+    // return the hash of a (k - 1)-mer.
+
+    /// The hash of the k-mer one base on: `out_base` its first, `in_base` the next after its last.
     fn manual_roll_forward(
         hash: Self::HashTypeExtendable,
-        k: usize,
+        config: Self::HashConfig,
         out_base: u8,
         in_base: u8,
     ) -> Self::HashTypeExtendable;
 
+    /// The hash of the k-mer one base back: `out_base` its last, `in_base` the one before its
+    /// first.
     fn manual_roll_reverse(
         hash: Self::HashTypeExtendable,
-        k: usize,
+        config: Self::HashConfig,
         out_base: u8,
         in_base: u8,
     ) -> Self::HashTypeExtendable;
 
+    /// The hash of the (k - 1)-mer left without the first base, `out_base`.
     fn manual_remove_only_forward(
         hash: Self::HashTypeExtendable,
-        k: usize,
+        config: Self::HashConfig,
         out_base: u8,
     ) -> Self::HashTypeExtendable;
 
+    /// The hash of the (k - 1)-mer left without the last base, `out_base`.
     fn manual_remove_only_reverse(
         hash: Self::HashTypeExtendable,
-        k: usize,
+        config: Self::HashConfig,
         out_base: u8,
     ) -> Self::HashTypeExtendable;
 
@@ -165,30 +183,18 @@ impl HashableSequence for &[u8] {
     }
 }
 
-const RMMULT_CACHE_SIZE: usize = 8;
-
-fn init_rmmult(k: usize, multiplier: u128) -> [u128; RMMULT_CACHE_SIZE] {
-    fn fastexp(base: u128, mut exp: usize) -> u128 {
-        let mut result: u128 = 1;
-        let mut sqv = base;
-
-        while exp > 0 {
-            if exp & 0x1 == 1 {
-                result = result.wrapping_mul(sqv);
-            }
-            exp /= 2;
-            sqv = sqv.wrapping_mul(sqv);
+/// `multiplier` to the power `k - 1` (wrapping): the factor of a Rabin-Karp hash's first base,
+/// which rolling removes. Computed once per k-mer length, by the factories' `hash_config`.
+fn rabin_karp_rmmult(k: usize, multiplier: u128) -> u128 {
+    let (mut result, mut square, mut exp) = (1u128, multiplier, k.saturating_sub(1));
+    while exp > 0 {
+        if exp & 1 == 1 {
+            result = result.wrapping_mul(square);
         }
-
-        result
+        exp /= 2;
+        square = square.wrapping_mul(square);
     }
-
-    let mut cache = [0; RMMULT_CACHE_SIZE];
-    for k in k.saturating_sub(RMMULT_CACHE_SIZE / 2)..(k + RMMULT_CACHE_SIZE / 2) {
-        cache[k % RMMULT_CACHE_SIZE] = fastexp(multiplier, k.saturating_sub(1));
-    }
-
-    cache
+    result
 }
 
 #[cfg(test)]

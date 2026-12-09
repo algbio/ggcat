@@ -10,7 +10,6 @@ use io::concurrent::temp_reads::extra_data::{
     SequenceExtraDataCombiner, SequenceExtraDataConsecutiveCompression, TempBuffer,
 };
 use minimizer_bucketing::MinimizerBucketingExecutorFactory;
-use minimizer_bucketing::resplit_bucket::RewriteBucketCompute;
 use minimizer_bucketing::split_buckets::SplittedBucket;
 
 use parallel_processor::buckets::{BucketsCount, ExtraBucketData, ExtraBuckets, MultiChunkBucket};
@@ -49,7 +48,6 @@ pub trait KmersTransformExecutorFactory: Sized + 'static + Sync + Send {
     type AssociatedExtraDataWithMultiplicity: SequenceExtraDataConsecutiveCompression
         + SequenceExtraDataCombiner<SingleDataType = Self::AssociatedExtraData>
         + Copy;
-    type PreprocessorType: RewriteBucketCompute;
     type MapProcessorType: KmersTransformMapProcessor<
             Self,
             MapStruct = <Self::FinalExecutorType as KmersTransformFinalExecutor<Self>>::MapStruct,

@@ -3,7 +3,6 @@ use crate::map_processor::{KMERGE_TEMP_DIR, ParallelKmersMergeMapProcessor};
 use crate::structs::RetType;
 use ::dynamic_dispatch::dynamic_dispatch;
 use assembler_minimizer_bucketing::AssemblerMinimizerBucketingExecutorFactory;
-use assembler_minimizer_bucketing::rewrite_bucket::RewriteBucketComputeAssembler;
 use colors::colors_manager::ColorsManager;
 use colors::colors_manager::color_types::{
     GlobalColorsTableWriter, MinimizerBucketingMultipleSeqColorDataType,
@@ -15,7 +14,6 @@ use config::{
     get_compression_level_info, get_memory_mode,
 };
 use hashes::HashFunctionFactory;
-use hashes::default::MNHFactory;
 use kmers_transform::{
     KmersTransform, KmersTransformExecutorFactory, KmersTransformGlobalExtraData,
 };
@@ -90,7 +88,6 @@ impl<MH: HashFunctionFactory, CX: ColorsManager>
     type AssociatedExtraData = MinimizerBucketingSeqColorDataType<CX>;
     type AssociatedExtraDataWithMultiplicity = MinimizerBucketingMultipleSeqColorDataType<CX>;
 
-    type PreprocessorType = RewriteBucketComputeAssembler;
     type MapProcessorType = ParallelKmersMergeMapProcessor<MH, CX>;
     type FinalExecutorType = ParallelKmersMergeFinalExecutor<MH, CX>;
 
@@ -173,8 +170,6 @@ pub fn kmers_merge<MH: HashFunctionFactory, CX: ColorsManager>(
         .write()
         .start_phase("phase: kmers merge".to_string());
 
-    MNHFactory::initialize(k);
-    MH::initialize(k);
     *KMERGE_TEMP_DIR.write() = Some(out_directory.to_path_buf());
 
     let total_input_size = file_inputs

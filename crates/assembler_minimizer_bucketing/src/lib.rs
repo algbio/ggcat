@@ -1,5 +1,3 @@
-pub mod rewrite_bucket;
-
 use ::dynamic_dispatch::dynamic_dispatch;
 use colors::color_assigner::ColorAssigner;
 use colors::colors_manager::color_types::{
@@ -63,6 +61,8 @@ pub struct AssemblerMinimizerBucketingExecutor<CD: MinimizerBucketingSeqColorDat
     /// For whole buffers of input sequences; none for windows of a single m-mer.
     buffer_minimizers: Option<BufferMinimizers>,
     global_data: Arc<MinimizerBucketingCommonData<()>>,
+    /// The minimizer hash's configuration for m-mers.
+    minimizer_hash_config: <MNHFactory as HashFunctionFactory>::HashConfig,
     pub duplicates_bucket: BucketIndexType,
     _phantom: PhantomData<CD>,
     canonical: bool,
@@ -214,8 +214,6 @@ impl<CD: MinimizerBucketingSeqColorData> MinimizerBucketingExecutorFactory
     type PreprocessInfo = AssemblerPreprocessInfo<CD>;
     type StreamInfo = InputFileInfo;
 
-    type RewriteBucketCompute = rewrite_bucket::RewriteBucketComputeAssembler;
-
     type FlagsCount = typenum::U2;
 
     type ExecutorType = AssemblerMinimizerBucketingExecutor<CD>;
@@ -227,6 +225,7 @@ impl<CD: MinimizerBucketingSeqColorData> MinimizerBucketingExecutorFactory
             minimizer_queue: BatchMinQueue::new(global_data.k - global_data.m),
             buffer_minimizers: buffer_minimizers(global_data.k, global_data.m),
             global_data: global_data.clone(),
+            minimizer_hash_config: MNHFactory::hash_config(global_data.m),
             duplicates_bucket: global_data.buckets_count.normal_buckets_count as u16,
             canonical: global_data.canonical,
             _phantom: PhantomData,
@@ -257,6 +256,7 @@ impl<CD: MinimizerBucketingSeqColorData> AssemblerMinimizerBucketingExecutorFact
             minimizer_queue: BatchMinQueue::new(global_data.k - global_data.m),
             buffer_minimizers: buffer_minimizers(global_data.k, global_data.m),
             global_data: global_data.clone(),
+            minimizer_hash_config: MNHFactory::hash_config(global_data.m),
             duplicates_bucket,
             canonical: global_data.canonical,
             _phantom: PhantomData,
@@ -328,7 +328,7 @@ impl<CD: MinimizerBucketingSeqColorData>
         second_bits: usize,
         mut push_sequence: F,
     ) {
-        let hashes = MNHFactory::new(sequence, self.global_data.m);
+        let hashes = MNHFactory::new(sequence, self.minimizer_hash_config);
 
         let mut last_index = 1;
         let mut include_first = preprocess_info.include_first;
@@ -509,8 +509,6 @@ pub fn minimizer_bucketing<CX: ColorsManager>(
     forward_only: bool,
     lz_mode: LzMode,
 ) -> Vec<MultiChunkBucket> {
-    MNHFactory::initialize(k);
-
     PHASES_TIMES_MONITOR
         .write()
         .start_phase("phase: reads bucketing".to_string());

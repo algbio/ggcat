@@ -8,7 +8,6 @@ use colors::DefaultColorsSerializer;
 use colors::colors_manager::{ColorMapReader, ColorsManager, ColorsMergeManager};
 use config::{INTERMEDIATE_COMPRESSION_LEVEL_FAST, INTERMEDIATE_COMPRESSION_LEVEL_SLOW};
 use hashes::HashFunctionFactory;
-use hashes::default::MNHFactory;
 use io::sequences_reader::SequencesReader;
 use io::sequences_stream::general::GeneralSequenceBlockData;
 use io::{compute_stats_from_input_blocks, debug_load_buckets, debug_load_single_buckets};
@@ -67,9 +66,6 @@ pub fn run_query<MergingHash: HashFunctionFactory, QuerierColorsManager: ColorsM
     let temp_dir = temp_dir.unwrap_or(PathBuf::new());
 
     PHASES_TIMES_MONITOR.write().init();
-
-    MNHFactory::initialize(k);
-    MergingHash::initialize(k);
 
     let color_map = QuerierColorsManager::ColorsMergeManagerType::open_colors_table(
         graph_input.with_extension("colors.dat"),

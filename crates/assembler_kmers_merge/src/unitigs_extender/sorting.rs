@@ -365,6 +365,7 @@ impl<CX: ColorsManager> SortingExtender<CX> {
         superkmers_storage: &'a [u8],
         range: Range<usize>,
         k: usize,
+        hash_config: MH::HashConfig,
         suffix_length: usize,
         target_suffix_length: usize,
         abundance_cutoff: usize,
@@ -534,6 +535,7 @@ impl<CX: ColorsManager> SortingExtender<CX> {
                     if EVEN_K && (backward_extra_base || forward_extra_base) {
                         check_problematic_self_complemental_kmer::<MH>(
                             k,
+                            hash_config,
                             &read.as_reference(superkmers_storage),
                             |bws, fws| {
                                 let half_pass = multiplicity as usize / 2 >= abundance_cutoff;
@@ -652,6 +654,7 @@ impl<CX: ColorsManager> SortingExtender<CX> {
         extra_buffer: &TempBuffer<MinimizerBucketingMultipleSeqColorDataType<CX>>,
         superkmers_storage: &[u8],
         k: usize,
+        hash_config: MH::HashConfig,
         abundance_cutoff: usize,
         output_unitig: impl FnMut(
             &mut UnitigExtensionColorsData<CX>,
@@ -668,6 +671,7 @@ impl<CX: ColorsManager> SortingExtender<CX> {
                 extra_buffer,
                 superkmers_storage,
                 k,
+                hash_config,
                 abundance_cutoff,
                 output_unitig,
             )
@@ -678,6 +682,7 @@ impl<CX: ColorsManager> SortingExtender<CX> {
                 extra_buffer,
                 superkmers_storage,
                 k,
+                hash_config,
                 abundance_cutoff,
                 output_unitig,
             )
@@ -695,6 +700,7 @@ impl<CX: ColorsManager> SortingExtender<CX> {
         extra_buffer: &TempBuffer<MinimizerBucketingMultipleSeqColorDataType<CX>>,
         superkmers_storage: &[u8],
         k: usize,
+        hash_config: MH::HashConfig,
         abundance_cutoff: usize,
         mut output_unitig: impl FnMut(
             &mut UnitigExtensionColorsData<CX>,
@@ -956,6 +962,7 @@ impl<CX: ColorsManager> SortingExtender<CX> {
                 superkmers_storage,
                 suffix_stack_block_start..suffix_stack_block_last,
                 k,
+                hash_config,
                 needed_suffix,
                 max_allowed_suffix,
                 abundance_cutoff,

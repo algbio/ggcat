@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "addr2line"
-version = "0.25.1"
+version = "0.27.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b5d307320b3181d6d7954e663bd7c774a838b8220fe0593c86d9fb09f498b4b"
+checksum = "e567177890eb1617b1f774005b66b26b2377afd138a2ca37aae7d8f0c81429d4"
 dependencies = [
  "gimli",
 ]
@@ -127,9 +127,9 @@ dependencies = [
 
 [[package]]
 name = "arc-swap"
-version = "1.9.3"
+version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "380962b3d93b99642e50b9febf72c071e97e8b32d86eae9cf4ef582bb960ae6e"
+checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
 dependencies = [
  "rustversion",
 ]
@@ -168,14 +168,14 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "backtrace"
-version = "0.3.76"
+version = "0.3.77"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb531853791a215d7c62a30daf0dde835f381ab5de4589cfe7c649d2cbe92bd6"
+checksum = "42f4220217f3288537b83684130f42fad43320b1c3b805f1910d683d52ded24f"
 dependencies = [
  "addr2line",
  "cfg-if",
  "libc",
- "miniz_oxide 0.8.9",
+ "miniz_oxide",
  "object",
  "rustc-demangle",
  "windows-link",
@@ -376,9 +376,9 @@ checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
 name = "byteorder"
-version = "1.5.0"
+version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "bytesize"
@@ -963,7 +963,7 @@ checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
 dependencies = [
  "crc32fast",
  "libz-sys",
- "miniz_oxide 0.9.1",
+ "miniz_oxide",
  "zlib-rs",
 ]
 
@@ -1124,7 +1124,7 @@ dependencies = [
  "parallel-processor",
  "parking_lot",
  "rayon",
- "streaming-libdeflate-rs",
+ "streaming-libdeflate-rs 0.3.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "typenum",
 ]
 
@@ -1155,7 +1155,7 @@ dependencies = [
  "parking_lot",
  "rayon",
  "rustc-hash",
- "streaming-libdeflate-rs",
+ "streaming-libdeflate-rs 0.3.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "typenum",
 ]
 
@@ -1172,7 +1172,7 @@ dependencies = [
  "ggcat_structs",
  "ggcat_utils",
  "parallel-processor",
- "streaming-libdeflate-rs",
+ "streaming-libdeflate-rs 0.3.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "typenum",
 ]
 
@@ -1204,7 +1204,7 @@ dependencies = [
  "parallel-processor",
  "parking_lot",
  "rayon",
- "streaming-libdeflate-rs",
+ "streaming-libdeflate-rs 0.3.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "traitgraph-algo",
  "typenum",
 ]
@@ -1289,7 +1289,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "siphasher",
- "streaming-libdeflate-rs",
+ "streaming-libdeflate-rs 0.3.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "typenum",
 ]
 
@@ -1324,7 +1324,7 @@ dependencies = [
  "parallel-processor",
  "parking_lot",
  "rayon",
- "streaming-libdeflate-rs",
+ "streaming-libdeflate-rs 0.3.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "typenum",
 ]
 
@@ -1374,7 +1374,6 @@ dependencies = [
  "rand 0.8.8",
  "rustc-hash",
  "serde",
- "streaming-libdeflate-rs",
  "tar",
  "typenum",
  "zstd",
@@ -1397,7 +1396,7 @@ dependencies = [
  "parallel-processor",
  "parking_lot",
  "replace_with",
- "streaming-libdeflate-rs",
+ "streaming-libdeflate-rs 0.3.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "tokio",
  "typenum",
 ]
@@ -1423,7 +1422,7 @@ dependencies = [
  "parking_lot",
  "replace_with",
  "rustc-hash",
- "streaming-libdeflate-rs",
+ "streaming-libdeflate-rs 0.3.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "tokio",
  "typenum",
 ]
@@ -1454,7 +1453,7 @@ dependencies = [
  "parallel-processor",
  "parking_lot",
  "rayon",
- "streaming-libdeflate-rs",
+ "streaming-libdeflate-rs 0.3.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "typenum",
  "zstd",
 ]
@@ -1480,7 +1479,7 @@ dependencies = [
  "parallel-processor",
  "parking_lot",
  "serde",
- "streaming-libdeflate-rs",
+ "streaming-libdeflate-rs 0.3.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "typenum",
  "zstd",
 ]
@@ -1521,9 +1520,9 @@ dependencies = [
 
 [[package]]
 name = "gimli"
-version = "0.32.3"
+version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e629b9b98ef3dd8afe6ca2bd0f89306cec16d43d907889945bc5d6687f2f13c7"
+checksum = "1033caf0b349c518623b5396bfb2cf0bddf44f0306d543a250e5743297aafd10"
 
 [[package]]
 name = "half"
@@ -1808,7 +1807,7 @@ dependencies = [
  "lzcb-lz4-sys",
  "lzcb-lzma-sys",
  "lzcb-zstd-sys",
- "streaming-libdeflate-rs",
+ "streaming-libdeflate-rs 0.3.3 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -1909,15 +1908,6 @@ checksum = "c73f5c649995a115e1a0220b35e4df0a1294500477f97a91d0660fb5abeb574a"
 dependencies = [
  "libc",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "miniz_oxide"
-version = "0.8.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
-dependencies = [
- "adler2",
 ]
 
 [[package]]
@@ -2067,9 +2057,9 @@ dependencies = [
 
 [[package]]
 name = "object"
-version = "0.37.3"
+version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff76201f031d8863c38aa7f905eca4f53abbfa15f609db4277d44cd8938f33fe"
+checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
 dependencies = [
  "memchr",
 ]
@@ -2122,9 +2112,9 @@ dependencies = [
 
 [[package]]
 name = "parallel-processor"
-version = "0.3.5"
+version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f72475f6577ff393ca26a96759364e64f70c263b3b91c66e2f97ee6a8528c4a"
+checksum = "9115df13bd2204d0122dd5759d3e1d140ccbae39d0c2fb612706530a4786800d"
 dependencies = [
  "arc-swap",
  "backtrace",
@@ -2546,9 +2536,9 @@ checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.3"
+version = "2.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
+checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
 
 [[package]]
 name = "rustc_version"
@@ -2718,12 +2708,24 @@ dependencies = [
 
 [[package]]
 name = "streaming-libdeflate-rs"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91a06a043f1252583d62daf4f6c160620d30e1a80159dc1eb5338653bbe84774"
+version = "0.3.3"
 dependencies = [
  "crc32fast",
- "filebuffer",
+ "flate2",
+ "maligned",
+ "nightly-quirks",
+ "rayon",
+ "static_assertions",
+ "structopt",
+]
+
+[[package]]
+name = "streaming-libdeflate-rs"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de5400f9b0838bf1ca26ce013c6e6d24ef0fb300b660caebefd14d8dfd445bb4"
+dependencies = [
+ "crc32fast",
  "maligned",
  "nightly-quirks",
  "static_assertions",

@@ -176,7 +176,9 @@ pub fn memstorage_encode_read<
         }
         + read_bytes.len();
 
-    let mut data_ptr = reserve_space_fn(tot_bytes, tot_bytes + 8);
+    // Room past the record: 8 for the varint writes (copy_array_nooverwrite), and the 16-byte
+    // loads of the overflow hashes (compute_hash_aligned_overflow16) on its last read.
+    let mut data_ptr = reserve_space_fn(tot_bytes, tot_bytes + config::HASH_MAX_OVERREAD);
 
     unsafe {
         // First write fixed size data

@@ -352,7 +352,9 @@ impl<T: Copy, const LOCAL_FITTING: usize> Allocator<T, LOCAL_FITTING> {
             Some(index) => index,
             None => {
                 let index = self.data.len();
-                self.data.reserve(capacity);
+                // Spare room past the last block: the memstorage varint helpers read and write
+                // back 8 bytes from inside a record, past the end of a short one.
+                self.data.reserve(capacity + 8);
                 unsafe {
                     self.data.set_len(index + capacity);
                 }

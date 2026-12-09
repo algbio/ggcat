@@ -28,9 +28,10 @@ pub fn criterion_benchmark(c: &mut Criterion) {
     let read = CompressedRead::new_from_compressed(&bases, 63);
 
     for k in [15, 35, 47, 63] {
+        let config = cn_seqhash::u128::CanonicalSeqHashFactory::hash_config(k);
         c.bench_function(&format!("single-canonical-u128-k{}", k), |b| {
             b.iter(|| {
-                let hashes = cn_seqhash::u128::CanonicalSeqHashFactory::new(read, k);
+                let hashes = cn_seqhash::u128::CanonicalSeqHashFactory::new(read, config);
                 let hash = hashes.iter().next().unwrap();
                 black_box(hash);
             })

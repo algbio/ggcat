@@ -114,7 +114,7 @@ fn splits_64_scalar(
     for lane in 0..SIMD_LANES {
         let bytes = &bases[lane * lane_bases / 4..(lane + 1) * lane_bases / 4];
         let read = CompressedRead::new_from_compressed(bytes, lane_bases);
-        let hashes = MNHFactory::new(read, m);
+        let hashes = MNHFactory::new(read, MNHFactory::hash_config(m));
         queue.get_minimizer_splits::<_, true>(
             hashes.iter_enumerate().map(|(index, hash)| {
                 (

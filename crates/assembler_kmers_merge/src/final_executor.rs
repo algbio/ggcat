@@ -51,6 +51,8 @@ pub struct ParallelKmersMergeFinalExecutor<MH: HashFunctionFactory, CX: ColorsMa
     >,
 
     colors_data: UnitigExtensionColorsData<CX>,
+    /// The k-mer hash's configuration for `global_data.k`.
+    hash_config: MH::HashConfig,
     _phantom: PhantomData<MH>,
 }
 
@@ -74,6 +76,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager> ParallelKmersMergeFinalExecutor
                 temp_color_buffer:
                     PartialUnitigExtraData::<PartialUnitigsColorStructure<CX>>::new_temp_buffer(),
             },
+            hash_config: MH::hash_config(global_data.k),
             _phantom: PhantomData,
         }
     }
@@ -102,6 +105,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager> ParallelKmersMergeFinalExecutor
         forward_linked: Option<H>,
         backward_linked: Option<H>,
         k: usize,
+        hash_config: MH::HashConfig,
         is_circular: bool,
         #[cfg(feature = "support_kmer_counters")]
         counters: io::partial_unitigs_extra_data::SequenceAbundance,
@@ -153,7 +157,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager> ParallelKmersMergeFinalExecutor
 
             let (left_bucket, left_should_rc) = backward_linked
                 .map(|hash| {
-                    let hash = hash.get_extremal_hash(out_seq, k, true);
+                    let hash = hash.get_extremal_hash(out_seq, k, hash_config, true);
                     (
                         MH::get_bucket(
                             0,
@@ -166,7 +170,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager> ParallelKmersMergeFinalExecutor
                 .unwrap_or((u16::MAX, false));
             let (right_bucket, right_should_rc) = forward_linked
                 .map(|hash| {
-                    let hash = hash.get_extremal_hash(out_seq, k, false);
+                    let hash = hash.get_extremal_hash(out_seq, k, hash_config, false);
                     (
                         MH::get_bucket(
                             0,
@@ -229,14 +233,27 @@ impl<MH: HashFunctionFactory, CX: ColorsManager> ParallelKmersMergeFinalExecutor
 #[inline(always)]
 pub fn check_problematic_self_complemental_kmer<MH: HashFunctionFactory>(
     k: usize,
+    hash_config: MH::HashConfig,
     kmer: &CompressedRead<'_>,
     action_on_match: impl FnOnce(bool, bool),
 ) {
     // Problematic read:
     debug_assert_eq!(k % 2, 0);
 
-    let hash_bw = HashGenerator::<MH>::get_extremal_hash(&DelayedHashComputation, *kmer, k, true);
-    let hash_fw = HashGenerator::<MH>::get_extremal_hash(&DelayedHashComputation, *kmer, k, false);
+    let hash_bw = HashGenerator::<MH>::get_extremal_hash(
+        &DelayedHashComputation,
+        *kmer,
+        k,
+        hash_config,
+        true,
+    );
+    let hash_fw = HashGenerator::<MH>::get_extremal_hash(
+        &DelayedHashComputation,
+        *kmer,
+        k,
+        hash_config,
+        false,
+    );
 
     // - self complemental
     if hash_bw.is_rc_symmetric() || hash_fw.is_rc_symmetric() {
@@ -265,6 +282,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager>
 
         let map_struct = map_struct_packet.deref_mut();
 
+        let hash_config = self.hash_config;
         let mut tmp_final_unitigs_buffer = global_data.final_unitigs_file.new_buffer(
             DEFAULT_OUTPUT_BUFFER_SIZE,
             true,
@@ -300,6 +318,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager>
 
                             check_problematic_self_complemental_kmer::<MH>(
                                 map_struct.k,
+                                hash_config,
                                 &minimizer_elements[0].read.as_reference(superkmers_storage),
                                 |bws, fws| {
 
@@ -371,6 +390,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager>
                                 None
                             },
                             global_data.k,
+                            hash_config,
                             false,
                             #[cfg(feature = "support_kmer_counters")]
                             io::partial_unitigs_extra_data::SequenceAbundance {
@@ -392,6 +412,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager>
                         superkmers_extra_buffer,
                         superkmers_storage,
                         global_data.k,
+                        hash_config,
                         global_data.min_multiplicity,
                         |colors_data, read, fw_linked, bw_linked, _abundance| {
                             stats!(
@@ -406,6 +427,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager>
                                 fw_linked,
                                 bw_linked,
                                 global_data.k,
+                                hash_config,
                                 false,
                                 #[cfg(feature = "support_kmer_counters")]
                                 _abundance,
@@ -465,6 +487,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager>
                         fw_hash,
                         bw_hash,
                         global_data.k,
+                        hash_config,
                         is_circular,
                         #[cfg(feature = "support_kmer_counters")]
                         _abundance,

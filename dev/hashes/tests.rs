@@ -53,11 +53,13 @@ fn compute_hashes<FACTORY: HashFunctionFactory>(
 ) -> Vec<FACTORY::HashTypeExtendable> {
     if compress {
         let compressed = to_compressed(bases);
-        FACTORY::new(CompressedBases(&compressed), k)
+        FACTORY::new(CompressedBases(&compressed), FACTORY::hash_config(k))
             .iter()
             .collect()
     } else {
-        FACTORY::new(bases, k).iter().collect()
+        FACTORY::new(bases, FACTORY::hash_config(k))
+            .iter()
+            .collect()
     }
 }
 
@@ -91,7 +93,7 @@ impl<'a> HashableSequence for CompressedRead<'a> {
 
 pub fn test_hash_function<FACTORY: HashFunctionFactory>(kvalues: &[usize], canonical: bool) {
     for kval in kvalues {
-        FACTORY::initialize(*kval);
+        let config = FACTORY::hash_config(*kval);
 
         let test_bases = generate_bases(*kval * 10, 773 + *kval as u64);
 
@@ -180,7 +182,7 @@ pub fn test_hash_function<FACTORY: HashFunctionFactory>(kvalues: &[usize], canon
             for i in 0..hashes.len() - 1 {
                 let manual_roll = FACTORY::manual_roll_forward(
                     hashes[i],
-                    *kval,
+                    config,
                     Utils::compress_base(test_bases[i]),
                     Utils::compress_base(test_bases[i + *kval]),
                 );
@@ -190,7 +192,7 @@ pub fn test_hash_function<FACTORY: HashFunctionFactory>(kvalues: &[usize], canon
             for i in (1..hashes.len()).rev() {
                 let manual_roll = FACTORY::manual_roll_reverse(
                     hashes[i],
-                    *kval,
+                    config,
                     Utils::compress_base(test_bases[i + *kval - 1]),
                     Utils::compress_base(test_bases[i - 1]),
                 );
@@ -205,7 +207,7 @@ pub fn test_hash_function<FACTORY: HashFunctionFactory>(kvalues: &[usize], canon
             for i in 0..hashes.len() {
                 let manual_roll = FACTORY::manual_remove_only_forward(
                     hashes[i],
-                    *kval,
+                    config,
                     Utils::compress_base(test_bases[i]),
                 );
                 assert_eq!(lhashes[i + 1], manual_roll);
@@ -219,7 +221,7 @@ pub fn test_hash_function<FACTORY: HashFunctionFactory>(kvalues: &[usize], canon
             for i in (0..hashes.len()).rev() {
                 let manual_roll = FACTORY::manual_remove_only_reverse(
                     hashes[i],
-                    *kval,
+                    config,
                     Utils::compress_base(test_bases[i + *kval - 1]),
                 );
                 assert_eq!(lhashes[i], manual_roll);
@@ -236,7 +238,7 @@ pub fn test_hash_function<FACTORY: HashFunctionFactory>(kvalues: &[usize], canon
 
             for i in 0..(test_bases.len() - *kval) {
                 let kmer = compressed_read.sub_slice(i..(i + *kval));
-                let hash = FACTORY::new(kmer, *kval)
+                let hash = FACTORY::new(kmer, config)
                     .iter()
                     .next()
                     .unwrap()

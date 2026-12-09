@@ -57,6 +57,9 @@ pub fn build_maximal_unitigs_links<MH: HashFunctionFactory, CX: ColorsManager>(
     k: usize,
     indirect_file: &ConcurrentFileWriter,
 ) {
+    // Unitigs link on their (k - 1)-mer overlaps.
+    let overlap_hash_config = MH::hash_config(k - 1);
+
     // TODO: Parametrize depending on the reads count!
     const DEFAULT_BUCKET_HASHES_SIZE_LOG: usize = 8;
 
@@ -131,15 +134,18 @@ pub fn build_maximal_unitigs_links<MH: HashFunctionFactory, CX: ColorsManager>(
                             let read_len = read.bases_count();
                             unitigs_partial_count += 1;
 
-                            let first_hash = MH::new(read.sub_slice(0..(k - 1)), k - 1)
-                                .iter()
-                                .next()
-                                .unwrap();
-                            let last_hash =
-                                MH::new(read.sub_slice((read_len - k + 1)..read_len), k - 1)
+                            let first_hash =
+                                MH::new(read.sub_slice(0..(k - 1)), overlap_hash_config)
                                     .iter()
                                     .next()
                                     .unwrap();
+                            let last_hash = MH::new(
+                                read.sub_slice((read_len - k + 1)..read_len),
+                                overlap_hash_config,
+                            )
+                            .iter()
+                            .next()
+                            .unwrap();
 
                             let first_hash_unx = first_hash.to_unextendable();
                             let last_hash_unx = last_hash.to_unextendable();

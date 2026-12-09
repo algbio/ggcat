@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 fn get_sequence_bucket<C>(
     k: usize,
-    m: usize,
+    minimizer_hash_config: <MNHFactory as HashFunctionFactory>::HashConfig,
     seq_data: &DeserializedRead<'_, C>,
     used_hash_bits: usize,
     bucket_bits_count: usize,
@@ -21,7 +21,10 @@ fn get_sequence_bucket<C>(
     let decr_val =
         ((seq_data.read.bases_count() == k) && (seq_data.flags & READ_FLAG_INCL_END) == 0) as usize;
 
-    let hashes = MNHFactory::new(seq_data.read.sub_slice((1 - decr_val)..(k - decr_val)), m);
+    let hashes = MNHFactory::new(
+        seq_data.read.sub_slice((1 - decr_val)..(k - decr_val)),
+        minimizer_hash_config,
+    );
 
     let minimizer = hashes.iter().min_by_key(|k| k.to_unextendable()).unwrap();
 
@@ -52,6 +55,8 @@ pub fn compute_stats_for_bucket<MH: HashFunctionFactory>(
         .collect::<Vec<_>>();
 
     let mut total_counters = vec![0; second_buckets_count];
+    let hash_config = MH::hash_config(k);
+    let minimizer_hash_config = MNHFactory::hash_config(m);
 
     TypedStreamReader::get_items::<
         CompressedReadsBucketDataSerializer<
@@ -69,13 +74,13 @@ pub fn compute_stats_for_bucket<MH: HashFunctionFactory>(
         |read_info, _| {
             let orig_bucket = get_sequence_bucket::<()>(
                 k,
-                m,
+                minimizer_hash_config,
                 &read_info,
                 buckets_count.ilog2() as usize,
                 second_buckets_log,
             ) as usize;
 
-            let hashes = MH::new(read_info.read, k);
+            let hashes = MH::new(read_info.read, hash_config);
 
             for hash in hashes.iter() {
                 total_counters[orig_bucket] += 1;

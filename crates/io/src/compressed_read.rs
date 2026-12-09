@@ -318,6 +318,8 @@ impl CompressedReadIndipendent {
     ) -> CompressedReadIndipendent {
         let start = storage.len() * 4 + if ALIGNED { 0 } else { read.start as usize };
         storage.extend_from_slice(read.get_packed_slice());
+        // The overflow hashes (compute_hash_aligned_overflow16) load 16-byte words past a read.
+        storage.reserve(config::HASH_MAX_OVERREAD);
         CompressedReadIndipendent {
             start,
             size: read.size,
@@ -332,7 +334,9 @@ impl CompressedReadIndipendent {
         let storage_start = storage.len();
         let bytes_count = (read.bases_count() + alignment as usize + 3) / 4;
         read.copy_to_buffer(storage);
-        storage.reserve(ALIGNMENT_WORD_SIZE);
+        // offset_read rewrites a whole word that can start at the end of the shifted bytes,
+        // which can be one byte past the copied ones: reserve the word past them.
+        storage.reserve(storage_start + bytes_count + ALIGNMENT_WORD_SIZE - storage.len());
         unsafe {
             storage.set_len(storage_start + bytes_count);
         }
@@ -752,7 +756,9 @@ impl<'a> CompressedRead<'a> {
             } else {
                 self.copy_to_buffer(buffer);
             }
-            buffer.reserve(8);
+            // offset_read rewrites a whole word that can start at the end of the shifted bytes,
+            // which can be one byte past the copied ones: reserve the word past required_len.
+            buffer.reserve(required_len + ALIGNMENT_WORD_SIZE - buffer.len());
             unsafe {
                 buffer.set_len(required_len);
             }

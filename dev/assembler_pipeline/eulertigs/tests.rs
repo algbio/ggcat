@@ -46,12 +46,13 @@ fn test_rc_rotation() {
     );
 
     let mut unitigs = CircularUnionFind::new(1000);
+    let overlap_hash_config = CanonicalSeqHashFactory::hash_config(k - 1);
 
     let u1_index = unitigs.add_unitig(circular_unitig1.bases_count() - (k - 1));
     let u2_index = unitigs.add_unitig(circular_unitig2.bases_count() - (k - 1));
 
     println!("First sequence: {}", circular_unitig1.to_string());
-    for (offset, hash) in CanonicalSeqHashFactory::new(circular_unitig1, k - 1)
+    for (offset, hash) in CanonicalSeqHashFactory::new(circular_unitig1, overlap_hash_config)
         .iter()
         .enumerate()
     {
@@ -59,7 +60,7 @@ fn test_rc_rotation() {
     }
 
     println!("Second sequence: {}", circular_unitig2.to_string());
-    for (offset, hash) in CanonicalSeqHashFactory::new(circular_unitig2, k - 1)
+    for (offset, hash) in CanonicalSeqHashFactory::new(circular_unitig2, overlap_hash_config)
         .iter()
         .enumerate()
     {

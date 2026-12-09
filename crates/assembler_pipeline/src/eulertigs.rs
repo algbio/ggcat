@@ -412,6 +412,9 @@ pub fn build_eulertigs<
     k: usize,
     indirect_file: &ConcurrentFileWriter,
 ) {
+    // Unitigs are joined on their (k - 1)-mer overlaps.
+    let overlap_hash_config = MH::hash_config(k - 1);
+
     PHASES_TIMES_MONITOR
         .write()
         .start_phase("phase: eulertigs building part 1".to_string());
@@ -499,7 +502,10 @@ pub fn build_eulertigs<
                         ));
 
                         for (offset, hash) in
-                            MH::new(read.sub_slice(0..(copied_read.bases_count() - 1)), k - 1)
+                            MH::new(
+                                read.sub_slice(0..(copied_read.bases_count() - 1)),
+                                overlap_hash_config,
+                            )
                                 .iter()
                                 .enumerate()
                         {
@@ -717,7 +723,9 @@ pub fn build_eulertigs<
                                     CX::ColorsMergeManagerType::get_color_from_fully_joined_buffer(
                                         &indirect_readdata.output_extra_buffer,
                                     );
-                                for (offset, hash) in MH::new(part, k - 1).iter().enumerate() {
+                                for (offset, hash) in
+                                    MH::new(part, overlap_hash_config).iter().enumerate()
+                                {
                                     if let Some(kmer) =
                                         circular_unitigs_kmers_map.get(&hash.to_unextendable())
                                     {

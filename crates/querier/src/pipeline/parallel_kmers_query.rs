@@ -10,15 +10,13 @@ use colors::colors_manager::{
     ColorsManager, MinimizerBucketingSeqColorData, MinimizerBucketingSeqColorDataIterable,
 };
 use config::{
-    BucketIndexType, DEFAULT_PER_CPU_BUFFER_SIZE, MultiplicityCounterType,
-    RESPLITTING_MAX_K_M_DIFFERENCE, SwapPriority, get_memory_mode,
+    BucketIndexType, DEFAULT_PER_CPU_BUFFER_SIZE, RESPLITTING_MAX_K_M_DIFFERENCE, SwapPriority,
+    get_memory_mode,
 };
 use hashbrown::HashMap;
 use hashes::HashFunction;
 use hashes::HashFunctionFactory;
-use hashes::default::MNHFactory;
 use hashes::{ExtendableHashTraitType, HashableSequence};
-use io::compressed_read::CompressedRead;
 use io::concurrent::temp_reads::creads_utils::DeserializedRead;
 use io::concurrent::temp_reads::extra_data::{
     SequenceExtraDataCombiner, SequenceExtraDataConsecutiveCompression,
@@ -29,7 +27,6 @@ use kmers_transform::{
     GroupProcessStats, KmersTransform, KmersTransformExecutorFactory, KmersTransformFinalExecutor,
     KmersTransformGlobalExtraData, KmersTransformMapProcessor,
 };
-use minimizer_bucketing::resplit_bucket::RewriteBucketCompute;
 use minimizer_bucketing::{MinimizerBucketingCommonData, MinimizerBucketingExecutorFactory};
 use parallel_processor::buckets::concurrent::{BucketsThreadBuffer, BucketsThreadDispatcher};
 use parallel_processor::buckets::writers::lock_free_binary_writer::LockFreeBinaryWriter;
@@ -229,7 +226,6 @@ impl<MH: HashFunctionFactory, CX: ColorsManager> KmersTransformExecutorFactory
     type AssociatedExtraDataWithMultiplicity =
         QueryKmersReferenceData<MinimizerBucketingSeqColorDataType<CX>>;
 
-    type PreprocessorType = RewriteBucketComputeQuery;
     type MapProcessorType = ParallelKmersQueryMapProcessor<MH, CX>;
     type FinalExecutorType = ParallelKmersQueryFinalExecutor<MH, CX>;
 
@@ -255,6 +251,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager> KmersTransformExecutorFactory
             map_packet: None,
             kmers_count: 0,
             k: global_data.k,
+            hash_config: MH::hash_config(global_data.k),
             _phantom: PhantomData,
         }
     }
@@ -274,30 +271,6 @@ impl<MH: HashFunctionFactory, CX: ColorsManager> KmersTransformExecutorFactory
             query_map: HashMap::new(),
             _phantom: PhantomData,
         }
-    }
-}
-
-pub struct RewriteBucketComputeQuery;
-
-impl RewriteBucketCompute for RewriteBucketComputeQuery {
-    fn get_rewrite_bucket<C>(
-        k: usize,
-        m: usize,
-        seq_data: &(u8, u8, C, CompressedRead, MultiplicityCounterType),
-        used_hash_bits: usize,
-        bucket_bits_count: usize,
-    ) -> BucketIndexType {
-        let read = &seq_data.3;
-
-        let hashes = MNHFactory::new(read.sub_slice(0..k), m);
-
-        let minimizer = hashes.iter().min_by_key(|kh| kh.to_unextendable()).unwrap();
-
-        MNHFactory::get_bucket(
-            used_hash_bits,
-            bucket_bits_count,
-            minimizer.to_unextendable(),
-        )
     }
 }
 
@@ -336,6 +309,8 @@ struct ParallelKmersQueryMapProcessor<MH: HashFunctionFactory, CX: ColorsManager
     map_packet: Option<Packet<ParallelKmersQueryMapPacket<MH, SingleKmerColorDataType<CX>>>>,
     kmers_count: u64,
     k: usize,
+    /// The k-mer hash's configuration for `k`.
+    hash_config: MH::HashConfig,
     _phantom: PhantomData<CX>,
 }
 
@@ -376,7 +351,7 @@ impl<MH: HashFunctionFactory, CX: ColorsManager>
                 let k = self_.k;
                 let map_packet = unsafe { self_.map_packet.as_mut().unwrap_unchecked() };
 
-                let hashes = MH::new(read.read, k);
+                let hashes = MH::new(read.read, self_.hash_config);
 
                 self_.kmers_count += (read.read.bases_count() - k + 1) as u64;
 

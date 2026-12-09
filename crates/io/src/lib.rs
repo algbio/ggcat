@@ -18,7 +18,6 @@ pub mod binary_reader;
 pub mod compressed_read;
 pub mod concurrent;
 pub mod concurrent_filewriter;
-pub mod gzip_wrapper;
 pub mod ident_writer;
 pub mod input_size;
 pub mod lines_reader;

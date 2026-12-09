@@ -463,7 +463,9 @@ impl ColorsMergeManager for MultipleColorsManager {
         let rind = CompressedReadIndipendent::from_plain(seq, &mut storage);
         let read = rind.as_reference(&storage);
 
-        let hashes = MH::new(read, 31);
+        // k is fixed at 31 here (a debug helper, it is not given the real k).
+        let config = MH::hash_config(31);
+        let hashes = MH::new(read, config);
 
         let subslice = &colors_buffer.colors[color.slice_start..color.slice_end];
 
@@ -476,7 +478,7 @@ impl ColorsMergeManager for MultipleColorsManager {
             let entry = hmap.get(&hash.to_unextendable()).unwrap();
             let kmer_color = get_entry_color(data, entry.color_index);
             if kmer_color != color {
-                let hashes = MH::new(read, 31);
+                let hashes = MH::new(read, config);
                 ggcat_logging::error!(
                     "Error: {:?}",
                     hashes

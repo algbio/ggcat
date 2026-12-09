@@ -8,6 +8,12 @@ use dynamic_dispatch::dynamic_dispatch;
 use std::cmp::min;
 use std::mem::size_of;
 
+/// See [`HashFunctionFactory::HashConfig`]: `k - 1`, the rotation of a k-mer's first base.
+#[derive(Copy, Clone, Debug)]
+pub struct CanonicalNtHashConfig {
+    k_minus1: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct CanonicalNtHashIterator<N: HashableSequence> {
     seq: N,
@@ -18,7 +24,11 @@ pub struct CanonicalNtHashIterator<N: HashableSequence> {
 
 impl<N: HashableSequence> CanonicalNtHashIterator<N> {
     /// Creates a new NtHashIterator with internal state properly initialized.
-    pub fn new(seq: N, k: usize) -> Result<CanonicalNtHashIterator<N>, &'static str> {
+    pub fn new(
+        seq: N,
+        config: CanonicalNtHashConfig,
+    ) -> Result<CanonicalNtHashIterator<N>, &'static str> {
+        let k = config.k_minus1 as usize + 1;
         if k > seq.bases_count() {
             return Err("K out of range!");
         }
@@ -124,11 +134,21 @@ impl HashFunctionFactory for CanonicalNtHashIteratorFactory {
     const NULL_BASE: u8 = 4;
     const USABLE_HASH_BITS: usize = size_of::<Self::HashTypeUnextendable>() * 8;
 
-    fn initialize(_k: usize) {}
+    type HashConfig = CanonicalNtHashConfig;
+
+    fn hash_config(k: usize) -> Self::HashConfig {
+        assert!(
+            k >= 1 && k <= u32::MAX as usize,
+            "k {k} out of range for this hash"
+        );
+        CanonicalNtHashConfig {
+            k_minus1: (k - 1) as u32,
+        }
+    }
 
     #[inline(always)]
-    fn new<N: HashableSequence>(seq: N, k: usize) -> Self::HashIterator<N> {
-        CanonicalNtHashIterator::new(seq, k).unwrap()
+    fn new<N: HashableSequence>(seq: N, config: Self::HashConfig) -> Self::HashIterator<N> {
+        CanonicalNtHashIterator::new(seq, config).unwrap()
     }
 
     #[inline(always)]
@@ -161,15 +181,16 @@ impl HashFunctionFactory for CanonicalNtHashIteratorFactory {
     #[inline(always)]
     fn manual_roll_forward(
         hash: Self::HashTypeExtendable,
-        k: usize,
+        config: Self::HashConfig,
         out_base: u8,
         in_base: u8,
     ) -> Self::HashTypeExtendable {
         let ExtCanonicalNtHash(forward, reverse) = hash;
-        let k = k as u32;
+        let k_minus1 = config.k_minus1;
         ExtCanonicalNtHash(
-            (forward ^ h(out_base, true).rotate_left(k - 1)).rotate_left(1) ^ h(in_base, true),
-            (reverse ^ rc(out_base, true)).rotate_right(1) ^ rc(in_base, true).rotate_left(k - 1),
+            (forward ^ h(out_base, true).rotate_left(k_minus1)).rotate_left(1) ^ h(in_base, true),
+            (reverse ^ rc(out_base, true)).rotate_right(1)
+                ^ rc(in_base, true).rotate_left(k_minus1),
         )
     }
 
@@ -178,15 +199,15 @@ impl HashFunctionFactory for CanonicalNtHashIteratorFactory {
     #[inline(always)]
     fn manual_roll_reverse(
         hash: Self::HashTypeExtendable,
-        k: usize,
+        config: Self::HashConfig,
         out_base: u8,
         in_base: u8,
     ) -> Self::HashTypeExtendable {
         let ExtCanonicalNtHash(forward, reverse) = hash;
-        let k = k as u32;
+        let k_minus1 = config.k_minus1;
         ExtCanonicalNtHash(
-            (forward ^ h(out_base, true)).rotate_right(1) ^ h(in_base, true).rotate_left(k - 1),
-            (reverse ^ rc(out_base, true).rotate_left(k - 1)).rotate_left(1) ^ rc(in_base, true),
+            (forward ^ h(out_base, true)).rotate_right(1) ^ h(in_base, true).rotate_left(k_minus1),
+            (reverse ^ rc(out_base, true).rotate_left(k_minus1)).rotate_left(1) ^ rc(in_base, true),
         )
     }
 
@@ -194,12 +215,12 @@ impl HashFunctionFactory for CanonicalNtHashIteratorFactory {
     #[inline(always)]
     fn manual_remove_only_forward(
         hash: Self::HashTypeExtendable,
-        k: usize,
+        config: Self::HashConfig,
         out_base: u8,
     ) -> Self::HashTypeExtendable {
         let ExtCanonicalNtHash(forward, reverse) = hash;
         ExtCanonicalNtHash(
-            forward ^ h(out_base, true).rotate_left(k as u32 - 1),
+            forward ^ h(out_base, true).rotate_left(config.k_minus1),
             (reverse ^ rc(out_base, true)).rotate_right(1),
         )
     }
@@ -208,13 +229,13 @@ impl HashFunctionFactory for CanonicalNtHashIteratorFactory {
     #[inline(always)]
     fn manual_remove_only_reverse(
         hash: Self::HashTypeExtendable,
-        k: usize,
+        config: Self::HashConfig,
         out_base: u8,
     ) -> Self::HashTypeExtendable {
         let ExtCanonicalNtHash(forward, reverse) = hash;
         ExtCanonicalNtHash(
             (forward ^ h(out_base, true)).rotate_right(1),
-            reverse ^ rc(out_base, true).rotate_left(k as u32 - 1),
+            reverse ^ rc(out_base, true).rotate_left(config.k_minus1),
         )
     }
 

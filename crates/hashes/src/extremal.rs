@@ -5,6 +5,7 @@ pub trait HashGenerator<MH: HashFunctionFactory> {
         &self,
         seq: S,
         k: usize,
+        config: MH::HashConfig,
         beginning: bool,
     ) -> MH::HashTypeExtendable;
 }
@@ -16,6 +17,7 @@ impl<MH: HashFunctionFactory> HashGenerator<MH> for PrecomputedHash<MH> {
         &self,
         _seq: S,
         _k: usize,
+        _config: MH::HashConfig,
         _beginning: bool,
     ) -> MH::HashTypeExtendable {
         self.0
@@ -30,13 +32,17 @@ impl<MH: HashFunctionFactory> HashGenerator<MH> for DelayedHashComputation {
         &self,
         seq: S,
         k: usize,
+        config: MH::HashConfig,
         beginning: bool,
     ) -> <MH as HashFunctionFactory>::HashTypeExtendable {
         if beginning {
-            let hash = MH::new(seq, k);
+            let hash = MH::new(seq, config);
             hash.iter().next().unwrap()
         } else {
-            let hash = MH::new(seq.subslice(seq.bases_count() - k, seq.bases_count()), k);
+            let hash = MH::new(
+                seq.subslice(seq.bases_count() - k, seq.bases_count()),
+                config,
+            );
             hash.iter().next().unwrap()
         }
     }

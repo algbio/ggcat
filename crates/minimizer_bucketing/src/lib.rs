@@ -6,7 +6,6 @@ pub mod deduplicator;
 pub mod lz_superkmers;
 mod queue_data;
 mod reader;
-pub mod resplit_bucket;
 pub mod split_buckets;
 
 #[path = "../../../dev/minimizer_bucketing/diagnostics.rs"]
@@ -58,7 +57,6 @@ use parallel_processor::memory_data_size::MemoryDataSize;
 use parallel_processor::memory_fs::file::internal::MemoryFileMode;
 use parallel_processor::phase_times_monitor::PHASES_TIMES_MONITOR;
 use parking_lot::{Mutex, RwLock};
-use resplit_bucket::RewriteBucketCompute;
 use std::cmp::max;
 use std::marker::PhantomData;
 use std::ops::Deref;
@@ -159,8 +157,6 @@ pub trait MinimizerBucketingExecutorFactory: Sync + Send + Sized + 'static {
     type ReadExtraData: SequenceExtraDataConsecutiveCompression;
     type PreprocessInfo: Default;
     type StreamInfo: Clone + Sync + Send + Default + 'static;
-
-    type RewriteBucketCompute: RewriteBucketCompute;
 
     type FlagsCount: typenum::Unsigned + Sync + Send;
 

@@ -38,7 +38,7 @@ fn packed_bases(count: usize) -> Vec<u8> {
 
 fn hash_64_scalar(bases: &[u8], m: usize) -> u64 {
     let read = CompressedRead::new_from_compressed(bases, 4 * bases.len());
-    MNHFactory::new(read, m)
+    MNHFactory::new(read, MNHFactory::hash_config(m))
         .iter()
         .fold(0, |checksum, hash| checksum ^ hash.to_unextendable())
 }

@@ -100,6 +100,8 @@ struct SubsplitBestOrientationAndFlags {
 
 struct SubsplitGlobalData<MH: HashFunctionFactory> {
     k: usize,
+    /// The k-mer hash's configuration for `k`.
+    hash_config: MH::HashConfig,
     oversize_unitigs_file: ConcurrentFileWriter,
 
     extremities_hashmaps_presence: Vec<Mutex<HashMap<MH::HashTypeUnextendable, bool>>>,
@@ -134,6 +136,7 @@ fn find_best_orientation_and_flags<MH: HashFunctionFactory>(
             &DelayedHashComputation,
             read,
             global_data.k,
+            global_data.hash_config,
             beginning,
         );
 
@@ -509,6 +512,7 @@ pub fn extend_unitigs<MH: HashFunctionFactory, CX: ColorsManager>(
 
         let mut global_data = SubsplitGlobalData {
             k,
+            hash_config: MH::hash_config(k),
             oversize_unitigs_file: oversize_unitigs_file.clone(),
             // These hashmaps are used for two purposes:
             // - the first hashmap is to ensure that extremities are paired together when possible, so that between two adjacent unitigs at least one gets merged.
