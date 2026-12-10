@@ -519,23 +519,21 @@ pub fn minimizer_bucketing<CX: ColorsManager>(
         .into_iter()
         .zip(input_sizes)
         .enumerate()
-        .map(|(i, (sequences, size))| {
-            (
-                size,
-                MinimzerBucketingFilesReaderInputPacket {
-                    sequences,
-                    stream_info: InputFileInfo {
-                        file_color: colors
-                            .as_ref()
-                            .map_or(i as ColorIndexType, |colors| colors.input_color(i)),
-                        input: i,
-                        colors: colors.clone(),
-                    },
+        .map(
+            |(i, (sequences, size))| MinimzerBucketingFilesReaderInputPacket {
+                sequences,
+                stream_info: InputFileInfo {
+                    file_color: colors
+                        .as_ref()
+                        .map_or(i as ColorIndexType, |colors| colors.input_color(i)),
+                    input: i,
+                    colors: colors.clone(),
                 },
-            )
-        })
+                size,
+            },
+        )
         .collect();
-    input_files.sort_by_key(|(size, _)| *size);
+    input_files.sort_by_key(|packet| packet.size);
     input_files.reverse();
 
     GenericMinimizerBucketing::do_bucketing::<
@@ -544,7 +542,7 @@ pub fn minimizer_bucketing<CX: ColorsManager>(
         AssemblerMinimizerBucketingExecutorFactory<MinimizerBucketingSeqColorDataType<CX>>,
         GeneralSequencesStream,
     >(
-        input_files.into_iter().map(|(_, packet)| packet),
+        input_files.into_iter(),
         output_path,
         buckets_count,
         second_buckets_count,

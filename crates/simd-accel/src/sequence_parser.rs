@@ -384,6 +384,7 @@ impl SequenceParser {
         self.writer.end_record(exchange_buffer);
         let front = self.writer.front_base;
         self.writer.front_base += skip.bases;
+        self.writer.unhanded_bases += skip.bases;
         if let Some(packets) = &mut self.writer.packets {
             let front_after = self.writer.front_base;
             (packets.source_range_builder).advance_over_skip(

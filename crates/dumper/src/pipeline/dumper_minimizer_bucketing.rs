@@ -326,6 +326,9 @@ pub fn minimizer_bucketing<CX: ColorsManager>(
     let input_files = vec![MinimzerBucketingFilesReaderInputPacket {
         sequences: (graph_file, None),
         stream_info: (),
+        // No size: with one input, any size gives the same progress (0% until it is finished,
+        // see `MinimzerBucketingFilesReaderInputPacket::size`), and 0 needs no metadata query.
+        size: 0,
     }];
 
     GenericMinimizerBucketing::do_bucketing::<

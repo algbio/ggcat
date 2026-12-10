@@ -178,6 +178,8 @@ pub struct SequenceBuffer {
     /// On a packet, where each of the finder's lanes starts, if placed: see
     /// [`Self::lane_starts_in_buffer`].
     pub(crate) lane_starts_in_buffer: Vec<usize>,
+    /// See [`Self::input_bases`].
+    pub(crate) input_bases: u64,
 }
 
 impl SequenceBuffer {
@@ -195,6 +197,7 @@ impl SequenceBuffer {
             copy_destinations: Vec::new(),
             source_base_ranges: Vec::new(),
             lane_starts_in_buffer: Vec::new(),
+            input_bases: 0,
         }
     }
 
@@ -250,6 +253,14 @@ impl SequenceBuffer {
     /// sequence lines counted, those that are not ACGT and those skipped included. Else empty.
     pub fn stream_bases(&self) -> &[u64] {
         &self.stream_bases
+    }
+
+    /// How many bases of the input the buffer is in charge of: the bytes of the sequence lines
+    /// the parser read since it handed the buffer before it over, those that are not ACGT and
+    /// those of the sequences left out included, and the bases of the LZ copies it skipped. The
+    /// buffers count each base of the input once, the bases a split record repeats included.
+    pub fn input_bases(&self) -> u64 {
+        self.input_bases
     }
 
     /// On a packet, the copies skipped inside the buffer's base range, in stream order. Else
@@ -409,6 +420,7 @@ impl SequenceBuffer {
         self.copy_destinations.clear();
         self.source_base_ranges.clear();
         self.lane_starts_in_buffer.clear();
+        self.input_bases = 0;
     }
 
     /// Empties it for an input of `format`, with room for `bases` bytes of bases and `ident` of

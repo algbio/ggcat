@@ -90,6 +90,9 @@ pub struct MinimzerBucketingFilesReaderInputPacket<
 > {
     pub sequences: SequencesStream::SequenceBlockData,
     pub stream_info: Factory::StreamInfo,
+    /// The input's size, which weights it in the progress through the inputs: the size the
+    /// caller already has for it (the assembler's estimate), 0 where it has none.
+    pub size: u64,
 }
 
 pub trait MinimizerInputSequence: HashableSequence + Copy {
@@ -340,6 +343,41 @@ impl<GlobalData> MinimizerBucketingCommonData<GlobalData> {
     }
 }
 
+impl<E: MinimizerBucketingExecutorFactory + Sync + Send + 'static>
+    MinimizerBucketingExecutionContext<E>
+{
+    /// Logs the progress: the sequences and the input bases read, the input files finished and
+    /// started, the share of the input sizes finished, and the phase's eta and estimated total
+    /// time by that share. A file counts once finished.
+    fn log_progress(&self) {
+        let processed_files = self.processed_files.load(Ordering::Relaxed);
+        let done = match self.total_size {
+            0 => processed_files as f64 / max(1, self.total_files) as f64,
+            total => self.processed_size.load(Ordering::Relaxed) as f64 / total as f64,
+        }
+        .min(1.0);
+        let monitor = PHASES_TIMES_MONITOR.read();
+        let elapsed = monitor.get_phase_timer().as_secs_f64();
+        // The time of `share` of the phase, at the pace so far, in whole seconds.
+        let estimate = |share: f64| match done > 0.0 {
+            true => format!("{}s", (elapsed / done * share) as u64),
+            false => "N/A".to_string(),
+        };
+        ggcat_logging::info!(
+            "Elaborated {} sequences! [{}bp] ({}[{}]/{} => {:.2}%) {} phase eta: {} est. tot: {}",
+            self.seq_count.load(Ordering::Relaxed),
+            self.tot_bases_count.load(Ordering::Relaxed),
+            processed_files,
+            self.current_file.load(Ordering::Relaxed),
+            self.total_files,
+            done * 100.0,
+            monitor.get_formatted_counter_without_memory(),
+            estimate(1.0 - done),
+            estimate(1.0),
+        );
+    }
+}
+
 pub struct MinimizerBucketingExecutionContext<
     E: MinimizerBucketingExecutorFactory + Sync + Send + 'static,
 > {
@@ -359,6 +397,10 @@ pub struct MinimizerBucketingExecutionContext<
         RwLock<Option<AddressProducer<MinimizerBucketingQueueData<E::StreamInfo>>>>,
     pub processed_files: AtomicUsize,
     pub total_files: usize,
+    /// The sizes of the inputs finished (see [`MinimzerBucketingFilesReaderInputPacket::size`]),
+    /// and of all.
+    pub processed_size: AtomicU64,
+    pub total_size: u64,
     pub read_threads_count: usize,
     pub threads_count: usize,
     pub output_path: PathBuf,
@@ -551,11 +593,9 @@ impl<
                 lanes.begin_packet(destinations, sources, sequences, counting.k as u64);
             }
             sequences_count += buffer.len() as u64;
-            total_bases += buffer
-                .descriptions()
-                .iter()
-                .map(|sequence| sequence.bases_len as u64)
-                .sum::<u64>();
+            // Every base of the input it is in charge of, those of its skipped copies and those
+            // not ACGT included.
+            total_bases += buffer.input_bases();
             // A stream's end marker, or a packet of skipped copies only, has no sequence.
             if !buffer.is_empty() {
                 buckets_processor.process_buffer(
@@ -707,21 +747,7 @@ impl<
                 .is_ok();
 
             if do_print_log {
-                let current_file = context.current_file.load(Ordering::Relaxed);
-                let processed_files = context.processed_files.load(Ordering::Relaxed);
-
-                ggcat_logging::info!(
-                    "Elaborated {} sequences! [{}bp] ({}[{}]/{} => {:.2}%) {}",
-                    context.seq_count.load(Ordering::Relaxed),
-                    context.tot_bases_count.load(Ordering::Relaxed),
-                    processed_files,
-                    current_file,
-                    context.total_files,
-                    processed_files as f64 / max(1, context.total_files) as f64 * 100.0,
-                    PHASES_TIMES_MONITOR
-                        .read()
-                        .get_formatted_counter_without_memory()
-                );
+                context.log_progress();
             }
 
             // The packet back to its pool, then the streams its commits ended paired.
@@ -827,6 +853,8 @@ impl<
         {
             let status = receiver.wait_for_executors();
             if status.is_leader() {
+                // Every input read: the full counts.
+                context.log_progress();
                 if let Some(lz_streams) = &context.counting_streams {
                     // Every packet is committed by now, every stream's marker last.
                     assert!(
@@ -1019,6 +1047,8 @@ impl GenericMinimizerBucketing {
         }
         let read_threads_count = max(1, threads_count / 2);
         let compute_threads_count = max(1, threads_count.saturating_sub(read_threads_count / 4));
+        let input_blocks: Vec<_> = input_blocks.collect();
+        let total_size = input_blocks.iter().map(|input| input.size).sum();
 
         let uncompacted_buckets = Arc::new(MultiThreadBuckets::<UncompactedWriter>::new(
             buckets_count,
@@ -1117,6 +1147,8 @@ impl GenericMinimizerBucketing {
             executor_group_address: RwLock::new(None),
             processed_files: AtomicUsize::new(0),
             total_files: input_blocks.len(),
+            processed_size: AtomicU64::new(0),
+            total_size,
             common: Arc::new(MinimizerBucketingCommonData {
                 duplicate_positions: lz_mode == LzMode::SkipAndCount,
                 ..MinimizerBucketingCommonData::new(

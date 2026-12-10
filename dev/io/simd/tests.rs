@@ -243,6 +243,21 @@ struct Packet {
     destinations: Vec<CopyDestination>,
     lane_starts: Vec<usize>,
     sources: Vec<std::ops::Range<u64>>,
+    input_bases: u64,
+}
+
+/// The input bases the buffers of `packets` count, in all.
+fn input_bases(packets: &[Packet]) -> u64 {
+    packets.iter().map(|packet| packet.input_bases).sum()
+}
+
+/// The bases of the reads of a FASTQ text: the bytes of its sequence lines.
+fn fastq_bases(fastq: &[u8]) -> u64 {
+    (fastq.split(|&byte| byte == b'\n'))
+        .skip(1)
+        .step_by(4)
+        .map(|line| line.len() as u64)
+        .sum()
 }
 
 /// The lanes of the SIMD finder, as the split settings place them on counted packets.
@@ -290,6 +305,7 @@ fn packets(
                 destinations: buffer.copy_destinations().to_vec(),
                 lane_starts: buffer.lane_starts_in_buffer().to_vec(),
                 sources: buffer.source_base_ranges().to_vec(),
+                input_bases: buffer.input_bases(),
             });
             buffer
         },
@@ -471,6 +487,8 @@ fn check_stream(packets: &[&Packet], text: &[u8], margin: usize, at: &str) -> (u
 /// two compressed members of a tar are two streams, and each packet places its lanes off the
 /// copies' margins. Skipping only, no packet is stamped. The
 /// 31-mers are those of a read with LZ off, whose buffers carry no packet info and no records.
+/// In every mode the buffers count each base of the input once, the N runs, the sequences left
+/// out, the skipped copies and the FASTQ reads included.
 #[test]
 fn counted_streams_come_in_packets_with_exact_copy_records() {
     let directory = directory("packets");
@@ -518,6 +536,10 @@ fn counted_streams_come_in_packets_with_exact_copy_records() {
             &path,
             &split_settings(LzMode::Off),
         );
+        let with_fastq = ["abce.tar.xz", "two.tar"].contains(&name);
+        let bases = texts.iter().map(|text| text.len() as u64).sum::<u64>()
+            + with_fastq as u64 * fastq_bases(&b);
+        assert_eq!(input_bases(&plain), bases, "{name}: the input bases, LZ off");
         for packet in &plain {
             assert!(packet.sources.is_empty(), "{name}: source ranges with LZ off");
             assert!(packet.lz.is_none(), "{name}: packet info with LZ off");
@@ -528,6 +550,7 @@ fn counted_streams_come_in_packets_with_exact_copy_records() {
             let name = format!("{name}, {lz_mode:?}");
             let mut reader = SimdSequencesReader::with_copybacks(copybacks());
             let tracked = packets(&mut reader, &path, &split_settings(lz_mode));
+            assert_eq!(input_bases(&tracked), bases, "{name}: the input bases");
             let counted = lz_mode == LzMode::SkipAndCount;
             // Counted, the FASTQ member's packets, and only they, are not stamped.
             let unstamped = tracked.iter().filter(|packet| packet.lz.is_none()).count();
@@ -650,13 +673,18 @@ fn decoder_streams(packets: &[Packet]) -> Vec<Vec<CountingStream<'_>>> {
 
 /// The inputs of [`counted_streams_come_in_packets_with_exact_copy_records`], fewer: each with the
 /// base strings of its decoder streams.
-fn cut_inputs() -> Vec<(&'static str, Vec<u8>, Vec<Vec<u8>>)> {
+/// Each input also with its bases, the FASTQ reads' included.
+fn cut_inputs() -> Vec<(&'static str, Vec<u8>, Vec<Vec<u8>>, u64)> {
     let (a, c) = (genomes(1, 6, 20_000), genomes(2, 4, 30_000));
     let b = reads(&genomes(3, 3, 20_000));
     let e = repeated_records(5, 60, 3_000);
+    let bases = |fasta: &[&[u8]], fastq: &[u8]| -> u64 {
+        let fasta = fasta.iter().map(|text| base_string(text).len() as u64);
+        fasta.sum::<u64>() + fastq_bases(fastq)
+    };
     vec![
-        ("a.fa.xz", xz(&a), vec![base_string(&a)]),
-        ("e.fa.xz", xz(&e), vec![base_string(&e)]),
+        ("a.fa.xz", xz(&a), vec![base_string(&a)], bases(&[&a], b"")),
+        ("e.fa.xz", xz(&e), vec![base_string(&e)], bases(&[&e], b"")),
         (
             "abce.tar.xz",
             xz(&tar(&[
@@ -666,6 +694,7 @@ fn cut_inputs() -> Vec<(&'static str, Vec<u8>, Vec<Vec<u8>>)> {
                 ("e.fa", &e),
             ])),
             vec![[base_string(&a), base_string(&c), base_string(&e)].concat()],
+            bases(&[&a, &c, &e], &b),
         ),
         (
             "two.tar",
@@ -675,6 +704,7 @@ fn cut_inputs() -> Vec<(&'static str, Vec<u8>, Vec<Vec<u8>>)> {
                 ("e.fa.xz", &xz(&e)),
             ]),
             vec![base_string(&c), base_string(&e)],
+            bases(&[&c, &e], &b),
         ),
     ]
 }
@@ -683,7 +713,8 @@ fn cut_inputs() -> Vec<(&'static str, Vec<u8>, Vec<Vec<u8>>)> {
 /// [`check_stream`] and [`check_sources`] over its own bases, from its base 0; no skipped copy
 /// takes its full source from before its floor (the front where it was cut); a counting stream
 /// holds packets besides its marker; a hard limit bounds each one's span up to one skip and one
-/// buffer; and all the 31-mers are those of a read with LZ off.
+/// buffer; all the 31-mers are those of a read with LZ off; and the buffers count each base of
+/// the input once, those cuts carry over included.
 #[test]
 fn cut_counting_streams_keep_their_kmers_and_their_sources() {
     let directory = directory("cuts");
@@ -731,7 +762,7 @@ fn cut_counting_streams_keep_their_kmers_and_their_sources() {
     let margin = split_settings(LzMode::SkipAndCount).copy_margin as usize;
     let (mut cuts, mut hard_cuts, mut carried, mut destinations) = (0, 0, 0, 0);
     let mut guarded_soft_cuts = 0;
-    for (name, encoded, texts) in cut_inputs() {
+    for (name, encoded, texts, bases) in cut_inputs() {
         let path = directory.join(name);
         std::fs::write(&path, encoded).unwrap();
         let plain = packets(
@@ -747,6 +778,7 @@ fn cut_counting_streams_keep_their_kmers_and_their_sources() {
             };
             let mut reader = SimdSequencesReader::with_copybacks(copybacks());
             let tracked = packets(&mut reader, &path, &settings);
+            assert_eq!(input_bases(&tracked), bases, "{at}: the input bases");
             let decoders = decoder_streams(&tracked);
             assert_eq!(decoders.len(), texts.len(), "{at}: the decoder streams");
             for (decoder, text) in decoders.iter().zip(&texts) {

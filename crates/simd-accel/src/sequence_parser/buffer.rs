@@ -220,6 +220,8 @@ pub(super) struct BufferWriter {
     /// lines of its tracked inputs parsed since [`SequenceParser::start_stream`], and those
     /// skipped. An untracked input of the stream (a FASTQ member) counts none.
     pub(super) front_base: u64,
+    /// The bases parsed or skipped since the last hand-over: see [`SequenceBuffer::input_bases`].
+    pub(super) unhanded_bases: u64,
     /// The base coordinate of the current record's base `record_bases_start`, once it has one.
     record_stream_base: u64,
     /// With counted LZ copies, the stream's packet stamps.
@@ -275,6 +277,7 @@ impl BufferWriter {
             records: 0,
             input_records: 0,
             front_base: 0,
+            unhanded_bases: 0,
             record_stream_base: 0,
             packets: None,
             tracked_input: false,
@@ -379,6 +382,7 @@ impl BufferWriter {
         }
         self.buffer.bases.extend_from_slice(&two_bits.to_le_bytes());
         self.record_bases += end - from;
+        self.unhanded_bases += (end - from) as u64;
         self.front_base += self.tracked_input as u64 * (end - from) as u64;
         self.split_at_non_acgt(non_acgt, from, end, first_base);
     }
@@ -396,6 +400,7 @@ impl BufferWriter {
     ) {
         let first_base = self.record_bases_start + self.record_bases;
         self.push_bases(two_bits, from, end);
+        self.unhanded_bases += (end - from) as u64;
         self.front_base += self.tracked_input as u64 * (end - from) as u64;
         self.split_at_non_acgt(non_acgt, from, end, first_base);
     }
@@ -737,6 +742,7 @@ impl BufferWriter {
     /// says. A packet is stamped first: its range from the last cut to the front.
     #[cold]
     fn give_buffer(&mut self, exchange_buffer: &mut impl FnMut(SequenceBuffer) -> SequenceBuffer) {
+        self.buffer.input_bases = std::mem::take(&mut self.unhanded_bases);
         if self.tracked_input
             && let Some(packets) = &mut self.packets
         {

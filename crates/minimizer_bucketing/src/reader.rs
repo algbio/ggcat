@@ -116,6 +116,7 @@ impl<Factory: MinimizerBucketingExecutorFactory, SequencesStream: GenericSequenc
 
             Factory::input_records(&context.common.global_data, &stream_info, records);
             context.processed_files.fetch_add(1, Ordering::Relaxed);
+            context.processed_size.fetch_add(input_packet.size, Ordering::Relaxed);
         }
     }
 }

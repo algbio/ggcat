@@ -355,10 +355,15 @@ pub fn minimizer_bucketing<CX: ColorsManager>(
         MinimzerBucketingFilesReaderInputPacket {
             sequences: (graph_file, None),
             stream_info: FileType::Graph,
+            // No sizes: the progress counts the two inputs as finished files (see
+            // `MinimzerBucketingFilesReaderInputPacket::size`).
+            size: 0,
         },
         MinimzerBucketingFilesReaderInputPacket {
             sequences: (query_file, None),
             stream_info: FileType::Query,
+            // As the graph's.
+            size: 0,
         },
     ];
 
