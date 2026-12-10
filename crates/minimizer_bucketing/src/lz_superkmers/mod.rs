@@ -10,20 +10,29 @@
 //! writer, which alone knows their type.
 
 /// Whether the diagnostic counters of the queues and streams are kept: with `detailed-stats`,
-/// and in this crate's tests, which check them.
-pub(crate) const STATS_ENABLED: bool = ggcat_logging::STATS || cfg!(test);
+/// and in this crate's tests, which check them. Their code is in `dev/`, compiled only then.
+pub(crate) const STATS_ENABLED: bool = cfg!(any(test, feature = "detailed-stats"));
 
-/// A diagnostic counter update, run only when [`STATS_ENABLED`]: type-checked in every build, and
-/// removed by the compiler without it.
+/// A diagnostic counter update: compiled only when [`STATS_ENABLED`].
 macro_rules! stat {
     ($($update:tt)*) => {
-        if $crate::lz_superkmers::STATS_ENABLED {
+        #[cfg(any(test, feature = "detailed-stats"))]
+        {
             $($update)*;
         }
     };
 }
 
+/// A value only the diagnostic counters read (see [`stat!`]): bound only when they are kept.
+macro_rules! stat_let {
+    ($name:ident = $value:expr) => {
+        #[cfg(any(test, feature = "detailed-stats"))]
+        let $name = $value;
+    };
+}
+
 pub mod buffer;
+#[cfg(any(test, feature = "lz-queue-capture"))]
 #[path = "../../../../dev/minimizer_bucketing/lz_superkmers/capture.rs"]
 pub mod capture;
 pub mod counters;
@@ -45,10 +54,15 @@ pub use deferred::CountingFilesConfig;
 pub use files::RecordHeaderDecoder;
 pub use lanes::{HeldSuperkmerLanes, PacketStaging, StagedSuperkmer};
 pub use margins::Verdict;
-pub use pairing::{FinishedStream, PairingScratch, PairingTotals, pair_stream};
+pub use pairing::{FinishedStream, PairingScratch, PairingStats, pair_stream};
+#[cfg(any(test, feature = "detailed-stats"))]
+pub use pairing::PairingTotals;
 pub(crate) use pairing::ThreadPairing;
+#[cfg(any(test, feature = "detailed-stats"))]
 pub use queue::QueueStats;
-pub use stream::{LzStreamRegistry, QueueReplay, ReplayStepTimes, CutPacket};
+pub use stream::{CutPacket, LzStreamRegistry};
+#[cfg(any(test, feature = "lz-queue-capture"))]
+pub use stream::{QueueReplay, ReplayStepTimes};
 
 use crate::{MinimizerBucketingExecutorFactory, NO_STREAM_BASE, PushSequenceInfo};
 use io::concurrent::temp_reads::extra_data::{SequenceExtraDataConsecutiveCompression, TempBuffer};

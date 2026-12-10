@@ -15,7 +15,7 @@ utils = { package = "ggcat_utils", path = "../utils" }
 dynamic-dispatch = "0.5.6"
 
 # Common libraries
-parallel-processor = "0.3.6"
+parallel-processor = "0.4.1"
 streaming-libdeflate-rs = "0.3.3"
 nightly-quirks = "0.1.5"
 
@@ -50,6 +50,12 @@ bincode = "2.0.1"
 typenum = "1.20.1"
 
 [features]
+# The full stats build: the diagnostic counters and log lines
+detailed-stats = [
+    "minimizer_bucketing/detailed-stats",
+    "assembler_kmers_merge/detailed-stats",
+    "kmers_transform/detailed-stats",
+]
 lz-queue-capture = ["minimizer_bucketing/lz-queue-capture"]
 support_kmer_counters = [
     "io/support_kmer_counters",

@@ -9,7 +9,7 @@ config = { package = "ggcat_config", path = "../config" }
 utils = { package = "ggcat_utils", path = "../utils" }
 
 # Common libraries
-parallel-processor = "0.3.6"
+parallel-processor = "0.4.1"
 streaming-libdeflate-rs = "0.3.3"
 nightly-quirks = "0.1.5"
 
@@ -46,6 +46,11 @@ rayon = "1.12.0"
 
 
 [features]
+# The debug counters (written to the run's stats file)
+detailed-stats = [
+    "parallel-processor/debug-counters",
+    "kmers_transform/detailed-stats",
+]
 support_kmer_counters = [
     "io/support_kmer_counters",
     "colors/support_kmer_counters",

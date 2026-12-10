@@ -45,8 +45,10 @@ pub mod block;
 pub mod flush;
 pub mod rank;
 
+#[cfg(any(test, feature = "detailed-stats"))]
 #[path = "../../../../../dev/minimizer_bucketing/lz_superkmers/queue/stats.rs"]
 mod stats;
+#[cfg(any(test, feature = "detailed-stats"))]
 pub use stats::QueueStats;
 
 use arena::{RunArena, RunMembers};

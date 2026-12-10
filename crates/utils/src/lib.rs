@@ -1,5 +1,3 @@
-#[macro_use]
-pub mod debug_functions;
 pub mod assembler_phases;
 pub mod dna_sequence;
 pub mod fast_rand_bool;

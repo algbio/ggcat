@@ -19,11 +19,15 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
+#[cfg(any(test, feature = "lz-queue-capture"))]
 #[path = "../../../../dev/minimizer_bucketing/lz_superkmers/stream/replay.rs"]
 mod replay;
+#[cfg(any(test, feature = "detailed-stats"))]
 #[path = "../../../../dev/minimizer_bucketing/lz_superkmers/stream/stats.rs"]
 mod stats;
+#[cfg(any(test, feature = "lz-queue-capture"))]
 pub use replay::{QueueReplay, ReplayStepTimes};
+#[cfg(any(test, feature = "detailed-stats"))]
 pub(super) use stats::StreamCommitTimes;
 
 /// A packet of a counting stream as cut: its stamp, and its queue input, encoded where it was cut
@@ -74,6 +78,7 @@ pub struct LzStreamRegistry {
     finished_streams: Mutex<Vec<FinishedStream>>,
     /// The streams' flushed queues, for the next streams.
     queue_pool: Arc<QueuePool>,
+    #[cfg(any(test, feature = "detailed-stats"))]
     stats: stats::StreamRegistryStats,
 }
 
@@ -87,6 +92,7 @@ impl LzStreamRegistry {
             queue_file_chunk_packets: *config::LZ_QUEUE_FILE_CHUNK_PACKETS,
             finished_streams: Mutex::default(),
             queue_pool: Arc::default(),
+            #[cfg(any(test, feature = "detailed-stats"))]
             stats: stats::StreamRegistryStats::default(),
         }
     }
@@ -143,7 +149,7 @@ impl LzStreamRegistry {
             );
         }
         let stream = self.get_stream_or_insert(id);
-        self.stats.record_packet_written(&packet);
+        stat!(self.stats.record_packet_written(&packet));
         if packet.queue_block.superkmer_count() > 0 {
             stat!(self.stats.record_held_bytes(superkmer_records.clone()));
             stream.superkmer_file.write_packet_block(

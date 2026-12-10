@@ -9,7 +9,7 @@ config = { package = "ggcat_config", path = "../config" }
 utils = { package = "ggcat_utils", path = "../utils" }
 
 # Common libraries
-parallel-processor = "0.3.6"
+parallel-processor = "0.4.1"
 streaming-libdeflate-rs = "0.3.3"
 nightly-quirks = "0.1.5"
 hashes = { package = "ggcat_hashes", path = "../hashes" }
@@ -28,3 +28,7 @@ tokio = "1.54.0"
 instrumenter = "0.1.4"
 ggcat-logging = { version = "2.2.0", path = "../logging" }
 typenum = "1.20.1"
+
+[features]
+# The debug counters (written to the run's stats file)
+detailed-stats = ["parallel-processor/debug-counters"]

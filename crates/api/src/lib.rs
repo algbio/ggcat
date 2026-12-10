@@ -10,10 +10,12 @@ use config::{KEEP_FILES, MEMORY_THRESHOLD_CLEAR_START_OFFSET, MINIMUM_GLOBAL_MEM
 pub use ggcat_logging::MessageLevel;
 use ggcat_logging::{UnrecoverableErrorLogging, info, warn};
 use io::sequences_reader::SequencesReader;
+#[cfg(feature = "detailed-stats")]
 use parallel_processor::enable_counters_logging;
 use parallel_processor::memory_data_size::MemoryDataSize;
 use parallel_processor::memory_fs::MemoryFs;
 use parallel_processor::memory_fs::allocator::MemoryAllocationLimits;
+#[cfg(feature = "detailed-stats")]
 use parallel_processor::phase_times_monitor::PHASES_TIMES_MONITOR;
 use parking_lot::Mutex;
 use sequence_output::structured_sequences::StructuredSequenceBackendWrapper;
@@ -24,6 +26,7 @@ use std::fs::create_dir_all;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+#[cfg(feature = "detailed-stats")]
 use std::time::Duration;
 
 pub use crate::utils::HashType;
@@ -58,6 +61,9 @@ pub mod debug {
     pub static DEBUG_HASH_TYPE: Mutex<HashType> = Mutex::new(HashType::Auto);
 
     pub static DEBUG_ONLY_BSTATS: AtomicBool = AtomicBool::new(false);
+
+    /// Appends the run's global stats (CPU, memory and disk) to the phases' log lines.
+    pub use parallel_processor::phase_times_monitor::PERFORMANCE_LOG;
 
     pub static BUCKETS_COUNT_LOG_FORCE: Mutex<Option<usize>> = Mutex::new(None);
 }
@@ -94,7 +100,8 @@ pub struct GGCATConfig {
     /// The default lz4 compression level for the intermediate files
     pub intermediate_compression_level: Option<u32>,
 
-    /// The path to an optional json-formatted real time stats file
+    /// The path to an optional json-formatted real time stats file (the debug counters, every
+    /// second): written only by `detailed-stats` builds
     pub stats_file: Option<PathBuf>,
 
     /// The messages callback, if present, no output will be automatically written to stdout
@@ -204,6 +211,7 @@ impl GGCATInstance {
             todo!("Force memory-only usage")
         }
 
+        #[cfg(feature = "detailed-stats")]
         if let Some(stats_file) = &config.stats_file {
             enable_counters_logging(stats_file, Duration::from_millis(1000), |val| {
                 val["phase"] = PHASES_TIMES_MONITOR.read().get_phase_desc().into();

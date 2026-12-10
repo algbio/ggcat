@@ -17,7 +17,7 @@ simd_accel = { package = "ggcat_simd_accel", path = "../simd-accel" }
 
 
 # Common libraries
-parallel-processor = "0.3.6"
+parallel-processor = "0.4.1"
 nightly-quirks = "0.1.5"
 
 # Pipeline libraries

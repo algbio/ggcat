@@ -111,7 +111,7 @@ impl StreamRegistryStats {
         if packet.packet_info.cut.is_some() {
             (self.streams_continuing_cuts).fetch_add(1, Ordering::Relaxed);
         }
-        stat!(self.packets_written.fetch_add(1, Ordering::Relaxed));
+        self.packets_written.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -123,9 +123,13 @@ impl LzStreamRegistry {
         (self.stats.normal_superkmers).fetch_add(normal_superkmers, Ordering::Relaxed);
     }
 
-    /// Logs the skipped copies committed and the counting streams continuing cut ones; with `detailed-stats`, what the commits did, the
-    /// queues' totals and where the commits spent their time.
+    /// With `detailed-stats` only: logs the skipped copies committed, the counting streams
+    /// continuing cut ones, what the commits did, the queues' totals and where the commits spent
+    /// their time.
     pub fn log_summary(&self) {
+        if !ggcat_logging::STATS {
+            return;
+        }
         let stats = &self.stats;
         let load = |value: &AtomicU64| value.load(Ordering::Relaxed);
         ggcat_logging::info!(
@@ -133,9 +137,6 @@ impl LzStreamRegistry {
             load(&stats.skipped_copies_written),
             load(&stats.streams_continuing_cuts)
         );
-        if !ggcat_logging::STATS {
-            return;
-        }
         let queue = *stats.queue_totals.lock();
         let (times, longest) = *stats.commit_times_total_and_longest.lock();
         ggcat_logging::info!(
@@ -189,9 +190,10 @@ impl LzStreamRegistry {
             time.map_or(0.0, |time| (time - stats.created_at).as_secs_f64())
         };
         ggcat_logging::info!(
-            "LZ stream {}: {} packets committed from {:.2} s to {:.2} s, busy {:.2} s \
+            "LZ stream {}: {} bases, {} packets committed from {:.2} s to {:.2} s, busy {:.2} s \
              (flush {:.2} s); {} superkmers, {} destinations, peak {} elements, arena {} bytes; {}",
             stream,
+            stream_queue.last_packet_end_base,
             stream_queue.commit_times.packets_committed,
             at(stream_queue.commit_times.first_commit_start),
             at(stream_queue.commit_times.last_commit_end),

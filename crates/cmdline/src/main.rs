@@ -99,6 +99,10 @@ struct CommonArgs {
     #[arg(long = "lz-off", help_heading = "Advanced Options")]
     pub lz_off: bool,
 
+    /// Append the run's global stats (CPU, memory and disk) to the phases' log lines
+    #[arg(long = "perf-log", help_heading = "Advanced Options")]
+    pub perf_log: bool,
+
     #[arg(short = 'j', long, default_value = "16")]
     pub threads_count: usize,
 
@@ -313,14 +317,21 @@ struct QueryArgs {
 // #[cfg(feature = "mem-analysis")]
 // static DEBUG_ALLOCATOR: DebugAllocator = DebugAllocator::new();
 
-fn initialize(args: &CommonArgs, out_file: &PathBuf) -> &'static GGCATInstance {
+fn initialize(
+    args: &CommonArgs,
+    // The run's stats file is named after it, in `detailed-stats` builds only.
+    #[cfg_attr(not(feature = "detailed-stats"), allow(unused_variables))] out_file: &PathBuf,
+) -> &'static GGCATInstance {
     let instance = GGCATInstance::create(GGCATConfig {
         temp_dir: Some(args.temp_dir.clone()),
         memory: args.memory,
         prefer_memory: args.prefer_memory,
         total_threads_count: args.threads_count,
         intermediate_compression_level: args.intermediate_compression_level,
+        #[cfg(feature = "detailed-stats")]
         stats_file: Some(out_file.with_extension("stats.log")),
+        #[cfg(not(feature = "detailed-stats"))]
+        stats_file: None,
         messages_callback: None,
     });
 
@@ -328,6 +339,7 @@ fn initialize(args: &CommonArgs, out_file: &PathBuf) -> &'static GGCATInstance {
     ggcat_api::debug::DEBUG_LZ_OFF.store(args.lz_off, Ordering::Relaxed);
     *ggcat_api::debug::BUCKETS_COUNT_LOG_FORCE.lock() = args.buckets_count_log;
     ggcat_api::debug::DEBUG_ONLY_BSTATS.store(args.only_bstats, Ordering::Relaxed);
+    ggcat_api::debug::PERFORMANCE_LOG.store(args.perf_log, Ordering::Relaxed);
     OUTPUT_COMPRESSION_LEVEL.store(args.output_compression_level, Ordering::Relaxed);
     *ggcat_api::debug::DEBUG_HASH_TYPE.lock() = match args.hash_type {
         HashType::Auto => ggcat_api::HashType::Auto,

@@ -18,7 +18,9 @@ use kmers_transform::{
 use parallel_processor::buckets::ExtraBucketData;
 use parallel_processor::execution_manager::objects_pool::PoolObjectTrait;
 use parallel_processor::execution_manager::packet::{Packet, PacketTrait};
+#[cfg(feature = "detailed-stats")]
 use parallel_processor::mt_debug_counters::counter::{AtomicCounter, AvgMode, MaxMode};
+#[cfg(feature = "detailed-stats")]
 use parallel_processor::mt_debug_counters::{declare_avg_counter_i64, declare_counter_i64};
 use parking_lot::RwLock;
 use rustc_hash::FxHasher;
@@ -228,8 +230,10 @@ impl<MH: HashFunctionFactory, CX: ColorsManager>
         &mut self,
         global_data: &<ParallelKmersMergeFactory<MH, CX> as KmersTransformExecutorFactory>::GlobalExtraData,
     ) -> Packet<Self::MapStruct> {
+        #[cfg(feature = "detailed-stats")]
         static COUNTER_KMERS_MAX: AtomicCounter<MaxMode> =
             declare_counter_i64!("kmers_cardinality_max", MaxMode, false);
+        #[cfg(feature = "detailed-stats")]
         static COUNTER_READS_AVG: AtomicCounter<AvgMode> =
             declare_avg_counter_i64!("correct_reads_avg", false);
 
@@ -252,8 +256,11 @@ impl<MH: HashFunctionFactory, CX: ColorsManager>
             .extender
             .set_suggested_sizes(kmers_total / batches_count, 256);
 
-        COUNTER_KMERS_MAX.max(all_kmers as i64);
-        COUNTER_READS_AVG.add_value(all_kmers as i64);
+        #[cfg(feature = "detailed-stats")]
+        {
+            COUNTER_KMERS_MAX.max(all_kmers as i64);
+            COUNTER_READS_AVG.add_value(all_kmers as i64);
+        }
 
         stats!(
             map_packet.detailed_stats.end_processor_time = ggcat_logging::get_stat_opt!(stats.start_time).elapsed().into();

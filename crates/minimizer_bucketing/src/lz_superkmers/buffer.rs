@@ -15,11 +15,16 @@ use super::margins::CopyEdges;
 use super::pairing::FinishedStream;
 use super::queue::block::{PacketQueueBlock, PacketQueueBlockBuilder};
 use super::queue::flush::{self, CountTarget};
-use super::queue::{PushedSuperkmer, Queue, QueuePool, QueueStats, SkippedCopy};
-use super::stream::{CutPacket, StreamCommitTimes};
+use super::queue::{PushedSuperkmer, Queue, QueuePool, SkippedCopy};
+#[cfg(any(test, feature = "detailed-stats"))]
+use super::queue::QueueStats;
+use super::stream::CutPacket;
+#[cfg(any(test, feature = "detailed-stats"))]
+use super::stream::StreamCommitTimes;
 use io::simd::{CopyDestination, LZ_STREAM_MAX_BASES};
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(any(test, feature = "detailed-stats"))]
 use std::time::Instant;
 
 /// What a stream counting its skipped copies needs to filter its margins' superkmers: the
@@ -40,6 +45,7 @@ pub struct FlushQueue {
     pool: Arc<QueuePool>,
     /// Superkmers ever pushed.
     superkmers_pushed: u64,
+    #[cfg(any(test, feature = "detailed-stats"))]
     pub stats: QueueStats,
 }
 
@@ -49,6 +55,7 @@ impl FlushQueue {
             lz_queue: None,
             pool,
             superkmers_pushed: 0,
+            #[cfg(any(test, feature = "detailed-stats"))]
             stats: QueueStats::default(),
         }
     }
@@ -57,6 +64,7 @@ impl FlushQueue {
         self.superkmers_pushed
     }
 
+    #[cfg(any(test, feature = "detailed-stats"))]
     pub fn queue_stats(&self) -> QueueStats {
         self.stats
     }
@@ -103,7 +111,9 @@ impl FlushQueue {
         let Some(mut queue) = self.lz_queue.take() else {
             return;
         };
-        let started = super::STATS_ENABLED.then(Instant::now);
+        stat_let!(started = super::STATS_ENABLED.then(Instant::now));
+        // Read by the diagnostic counters only.
+        #[allow(unused_variables)]
         let flushed = flush::flush_queue::<{ super::STATS_ENABLED }>(&mut queue, target);
         self.pool.give(queue);
         stat!({
@@ -125,12 +135,13 @@ pub struct StreamQueue {
     counting_params: CountingParams,
     /// The counts the queue gives, named by packet and local index (see [`super::deferred`]).
     pub(super) deferral: StreamCountRouter,
-    /// Where the base range of the last packet committed ends.
-    last_packet_end_base: u64,
+    /// Where the base range of the last packet committed ends: the stream's span, once ended.
+    pub(super) last_packet_end_base: u64,
     pub(super) is_ended: bool,
     /// Once the stream ends: its counts, the counts given and their multiplicities, summed.
     final_counts: Option<(StreamCounts, u64, u64)>,
     /// Where its commits spent their time.
+    #[cfg(any(test, feature = "detailed-stats"))]
     pub(super) commit_times: StreamCommitTimes,
 }
 
@@ -146,6 +157,7 @@ impl StreamQueue {
             last_packet_end_base: 0,
             is_ended: false,
             final_counts: None,
+            #[cfg(any(test, feature = "detailed-stats"))]
             commit_times: StreamCommitTimes::default(),
         }
     }
@@ -153,9 +165,9 @@ impl StreamQueue {
     /// Commits `packet`, the stream's next: its superkmers and copies to the queue, then at the
     /// stream's end the flush.
     pub fn commit_packet(&mut self, packet: &CutPacket) {
-        let started = ggcat_logging::STATS.then(Instant::now);
+        stat_let!(started = ggcat_logging::STATS.then(Instant::now));
         self.push_packet(packet);
-        let flush_started = ggcat_logging::STATS.then(Instant::now);
+        stat_let!(flush_started = ggcat_logging::STATS.then(Instant::now));
         if packet.packet_info.stream_end {
             self.end_stream();
         }

@@ -1,20 +1,19 @@
 //! The diagnostics of the pairings, kept with `detailed-stats` only: what they wrote, the time
 //! they took, and their log line.
 
-use super::*;
+use super::PairingStats;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
-/// What a stream's pairing did, summed over its superkmers: read by the diagnostics and the tests
-/// (the multiplicities, against the flush's).
-#[derive(Copy, Clone, Debug, Default)]
-pub struct PairingStats {
-    pub superkmers_paired: u64,
-    pub counts_read: u64,
-    pub multiplicity_sum: u64,
+/// What the run's pairings did, summed over the compute threads.
+#[derive(Default)]
+pub struct PairingTotals {
+    diagnostics: PairingDiagnostics,
 }
 
 /// What the pairings did, summed over the compute threads.
 #[derive(Default)]
-pub(super) struct PairingDiagnostics {
+struct PairingDiagnostics {
     streams_paired: AtomicU64,
     superkmers_paired: AtomicU64,
     counts_read: AtomicU64,
@@ -25,7 +24,7 @@ pub(super) struct PairingDiagnostics {
 }
 
 impl PairingDiagnostics {
-    pub(super) fn record_stream(&self, stats: &PairingStats, started: Option<Instant>) {
+    fn record_stream(&self, stats: &PairingStats, started: Option<Instant>) {
         let nanos = started.map_or(0, |started| started.elapsed().as_nanos() as u64);
         self.streams_paired.fetch_add(1, Ordering::Relaxed);
         (self.superkmers_paired).fetch_add(stats.superkmers_paired, Ordering::Relaxed);
@@ -37,6 +36,11 @@ impl PairingDiagnostics {
 }
 
 impl PairingTotals {
+    /// Counts a stream paired, of stats `stats`, started at `started` (if timed).
+    pub fn record_stream_paired(&self, stats: &PairingStats, started: Option<Instant>) {
+        self.diagnostics.record_stream(stats, started);
+    }
+
     /// The time now, to time a pairing with, if timed.
     pub fn start_time() -> Option<Instant> {
         ggcat_logging::STATS.then(Instant::now)

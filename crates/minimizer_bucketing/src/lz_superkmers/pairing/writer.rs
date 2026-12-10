@@ -1,7 +1,9 @@
 //! The pairing's writer: a bucketing thread writes each stream it pairs to its buckets'
 //! deduplicators, as wide records with their multiplicities.
 
-use super::{FinishedStream, PairingScratch, PairingTotals};
+use super::{FinishedStream, PairingScratch};
+#[cfg(any(test, feature = "detailed-stats"))]
+use super::PairingTotals;
 use crate::compactor::BucketsCompactor;
 use crate::deduplicator::{DedupExtraData, WideRecordEncoder, WideRecordSerializer};
 use crate::lz_superkmers::{LzStreamRegistry, decode_colors};
@@ -82,7 +84,9 @@ impl<
             ..
         } = self;
         let encoder = encoder.get_or_insert_with(|| WideRecordEncoder::new(context.common.k));
-        let started = PairingTotals::start_time();
+        stat_let!(started = PairingTotals::start_time());
+        // Read by the diagnostic counters only.
+        #[allow(unused_variables)]
         let stats = super::pair_stream(
             finished,
             KEEP_FILES.load(Ordering::Relaxed),
@@ -100,7 +104,7 @@ impl<
                 }
             },
         );
-        context.pairing_totals.record_stream_paired(&stats, started);
+        stat!(context.pairing_totals.record_stream_paired(&stats, started));
         MinimizerBucketingExecWriter::<SingleData, MultipleData, Executor>::help_compact(
             context,
             uncompacted_buckets,

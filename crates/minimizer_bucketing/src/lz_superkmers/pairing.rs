@@ -18,13 +18,12 @@ use parallel_processor::buckets::readers::lock_free_decoder::LockFreeStreamDecod
 use parallel_processor::memory_fs::RemoveFileMode;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
+#[cfg(any(test, feature = "detailed-stats"))]
 #[path = "../../../../dev/minimizer_bucketing/lz_superkmers/pairing/stats.rs"]
 mod stats;
-pub use stats::PairingStats;
-use stats::PairingDiagnostics;
+#[cfg(any(test, feature = "detailed-stats"))]
+pub use stats::PairingTotals;
 
 mod writer;
 pub(crate) use writer::ThreadPairing;
@@ -45,6 +44,15 @@ pub struct FinishedStream {
 #[derive(Default)]
 pub struct PairingScratch {
     chunk_bytes: Vec<u8>,
+}
+
+/// What a stream's pairing did, summed over its superkmers: its check reads the superkmers
+/// paired; the diagnostics and the tests read them all (the multiplicities, against the flush's).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct PairingStats {
+    pub superkmers_paired: u64,
+    pub counts_read: u64,
+    pub multiplicity_sum: u64,
 }
 
 /// Pairs the stream `finished`: gives each superkmer of its superkmer file to `emit_superkmer` as
@@ -141,19 +149,6 @@ pub fn pair_stream(
         "stream {stream}: superkmers paired, of the counts given"
     );
     stats
-}
-
-/// What the run's pairings did, summed over the compute threads: kept with `detailed-stats` only.
-#[derive(Default)]
-pub struct PairingTotals {
-    diagnostics: PairingDiagnostics,
-}
-
-impl PairingTotals {
-    /// Counts a stream paired, of stats `stats`, started at `started` (if timed).
-    pub fn record_stream_paired(&self, stats: &PairingStats, started: Option<Instant>) {
-        stat!(self.diagnostics.record_stream(stats, started));
-    }
 }
 
 #[cfg(test)]

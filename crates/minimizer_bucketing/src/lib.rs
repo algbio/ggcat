@@ -8,6 +8,7 @@ mod queue_data;
 mod reader;
 pub mod split_buckets;
 
+#[cfg(feature = "detailed-stats")]
 #[path = "../../../dev/minimizer_bucketing/diagnostics.rs"]
 mod diagnostics;
 
@@ -20,7 +21,7 @@ use crate::deduplicator::{
 };
 use crate::lz_superkmers::{
     CountingFilesConfig, CountingParams, HeldSuperkmerLanes, LzStreamRegistry,
-    PairingTotals, ThreadPairing,
+    ThreadPairing,
     CutPacket, StagedSuperkmer, Verdict, has_stream_base_position,
 };
 use crate::queue_data::MinimizerBucketingQueueData;
@@ -381,7 +382,8 @@ pub struct MinimizerBucketingExecutionContext<
     pub compactions: CompactionQueue,
 
     /// What the pairings of the counting streams did: see [`lz_superkmers::pairing`].
-    pub pairing_totals: PairingTotals,
+    #[cfg(any(test, feature = "detailed-stats"))]
+    pub pairing_totals: lz_superkmers::PairingTotals,
 
     pub forward_only: bool,
 }
@@ -654,10 +656,11 @@ impl<
                 // Its held superkmers, lane after lane, in stream order: the local indices of its
                 // block, written before its queue input, so that the stream's last commit finds
                 // every block written. Committed in stream order, by chunks of packets.
+                // The verdicts' counts are read by the diagnostic counters only.
+                #[allow(unused_variables)]
                 let (staged, dropped, normal) = lanes.take_packet_staging();
-                if ggcat_logging::STATS {
-                    lz_streams.record_lane_verdicts(dropped, normal);
-                }
+                #[cfg(feature = "detailed-stats")]
+                lz_streams.record_lane_verdicts(dropped, normal);
                 // Its queue input encoded here, in parallel: its commit only appends it.
                 let packet = CutPacket::cut(
                     lz.clone(),
@@ -830,8 +833,10 @@ impl<
                         lz_streams.has_no_open_streams(),
                         "streams with LZ copies left uncommitted at the end of the bucketing"
                     );
+                    #[cfg(feature = "detailed-stats")]
                     lz_streams.log_summary();
                 }
+                #[cfg(feature = "detailed-stats")]
                 let started = ggcat_logging::STATS.then(std::time::Instant::now);
                 // Every thread has left `execute` by now, so every dispatcher
                 // has handed its partial buffers over and the deduplicators
@@ -845,6 +850,7 @@ impl<
                     // Releases the last reference each one holds to the buckets.
                     drop(deduplicators);
                 }
+                #[cfg(feature = "detailed-stats")]
                 let drained = started.map(|started| started.elapsed());
 
                 let uncompacted = context.uncompacted_buckets.lock().take().unwrap();
@@ -853,8 +859,11 @@ impl<
                     .into_iter()
                     .map(|b| Mutex::new(b))
                     .collect();
-                diagnostics::log_bucketing_end_times(started, drained);
-                context.pairing_totals.log_summary();
+                #[cfg(feature = "detailed-stats")]
+                {
+                    diagnostics::log_bucketing_end_times(started, drained);
+                    context.pairing_totals.log_summary();
+                }
 
                 // Only present if some bucket stood its deduplicator down.
                 if let Some(narrow) = context.narrow_buckets.take() {
@@ -1152,7 +1161,8 @@ impl GenericMinimizerBucketing {
                 buckets_count.total_buckets_count,
                 2 * compute_threads_count,
             ),
-            pairing_totals: PairingTotals::default(),
+            #[cfg(any(test, feature = "detailed-stats"))]
+            pairing_totals: Default::default(),
             read_threads_count,
             forward_only,
         });

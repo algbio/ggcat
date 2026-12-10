@@ -16,17 +16,19 @@ use parallel_processor::execution_manager::executor::{AsyncExecutor, ExecutorRec
 use parallel_processor::execution_manager::objects_pool::PoolObjectTrait;
 use parallel_processor::execution_manager::packet::Packet;
 use parallel_processor::execution_manager::thread_pool::ExecutorsHandle;
-use parallel_processor::mt_debug_counters::counter::{AtomicCounter, SumMode};
+#[cfg(feature = "detailed-stats")]
+use parallel_processor::mt_debug_counters::counter::{AtomicCounter, AtomicCounterGuardSum, SumMode};
+#[cfg(feature = "detailed-stats")]
 use parallel_processor::mt_debug_counters::declare_counter_i64;
 use parking_lot::Mutex;
 use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use utils::track;
 
 pub struct KmersTransformProcessor<F: KmersTransformExecutorFactory>(PhantomData<F>);
 
+#[cfg(feature = "detailed-stats")]
 static ADDR_WAITING_COUNTER: AtomicCounter<SumMode> =
     declare_counter_i64!("kt_addr_wait_processor", SumMode, false);
 
@@ -75,7 +77,12 @@ impl<F: KmersTransformExecutorFactory> AsyncExecutor for KmersTransformProcessor
 
         let mut tmp_mult_buffer = <F::AssociatedExtraDataWithMultiplicity>::new_temp_buffer();
 
-        while let Ok(address) = track!(receiver.obtain_address(), ADDR_WAITING_COUNTER) {
+        while let Ok(address) = {
+            // Counts this thread as waiting for an address while it does.
+            #[cfg(feature = "detailed-stats")]
+            let _waiting = AtomicCounterGuardSum::new(&ADDR_WAITING_COUNTER, 1);
+            receiver.obtain_address()
+        } {
             let proc_info = address.get_init_data();
 
             let mut splitted_bucket = proc_info.splitted_bucket.lock().take().unwrap();

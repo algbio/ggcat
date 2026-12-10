@@ -9,7 +9,7 @@ edition = "2024"
 config = { package = "ggcat_config", path = "../config" }
 
 # Common libraries
-parallel-processor = "0.3.6"
+parallel-processor = "0.4.1"
 streaming-libdeflate-rs = "0.3.3"
 nightly-quirks = "0.1.5"
 
@@ -37,7 +37,9 @@ crossbeam = "0.8.5"
 [features]
 # Writes each counting stream's queue input to the folder `GGCAT_LZ_QUEUE_CAPTURE_DIR` names, for
 # the queue replays (see `lz_superkmers::capture`).
-lz-queue-capture = []
+lz-queue-capture = ["detailed-stats"]
+# The full stats build: the diagnostic counters and log lines, all of their code in dev/.
+detailed-stats = ["ggcat-logging/detailed-stats"]
 
 [dev-dependencies]
 # The packet setters the bucketing tests use
@@ -55,3 +57,4 @@ path = "../../dev/minimizer_bucketing/integration/canonical_compaction.rs"
 name = "lz-queue-replay"
 path = "../../dev/minimizer_bucketing/benches/lz-queue-replay.rs"
 harness = false
+required-features = ["lz-queue-capture"]
