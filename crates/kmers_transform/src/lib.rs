@@ -137,7 +137,16 @@ pub struct KmersTransform<F: KmersTransformExecutorFactory> {
     global_context: Arc<KmersTransformContext<F>>,
     normal_buckets_list: Vec<InputBucketDesc>,
     last_info_log: Mutex<Instant>,
+    resplits_since_log: Mutex<ResplitsSummary>,
     _phantom: PhantomData<F>,
+}
+
+/// Resplits done since the last progress log line, logged as one summary before it
+#[derive(Default)]
+struct ResplitsSummary {
+    buckets: usize,
+    subbuckets: usize,
+    last_sequences_average: u64,
 }
 
 pub struct KmersTransformContext<F: KmersTransformExecutorFactory> {
@@ -268,6 +277,7 @@ impl<F: KmersTransformExecutorFactory> KmersTransform<F> {
             global_context: execution_context,
             normal_buckets_list,
             last_info_log: Mutex::new(Instant::now()),
+            resplits_since_log: Mutex::new(ResplitsSummary::default()),
             _phantom: Default::default(),
         }
     }
@@ -315,6 +325,19 @@ impl<F: KmersTransformExecutorFactory> KmersTransform<F> {
 
         // Wait for the maps to be complete
         compute_thread_pool.join();
+
+        // Report the resplits done after the last progress log line
+        self.log_resplits_summary();
+    }
+
+    fn log_resplits_summary(&self) {
+        let resplits = std::mem::take(&mut *self.resplits_since_log.lock());
+        if resplits.buckets > 0 {
+            info!(
+                "Resplitted {} buckets in {} sub-buckets since the last log (average sequences per bucket: {})",
+                resplits.buckets, resplits.subbuckets, resplits.last_sequences_average
+            );
+        }
     }
 
     /// Splits a bucket in its sub-buckets and schedules them for processing
@@ -375,10 +398,12 @@ impl<F: KmersTransformExecutorFactory> KmersTransform<F> {
                             .max(*MIN_RESPLIT_BUCKETS_COUNT)
                             .min(*MAX_RESPLIT_BUCKETS_COUNT);
 
-                        info!(
-                            "Resplitted bucket in {} sub-buckets (average sequences per bucket: {})!",
-                            subbuckets_count, bucket_sequences_average
-                        );
+                        {
+                            let mut resplits = self.resplits_since_log.lock();
+                            resplits.buckets += 1;
+                            resplits.subbuckets += subbuckets_count as usize;
+                            resplits.last_sequences_average = bucket_sequences_average;
+                        }
                         self.global_context
                             .extra_buckets_count
                             .fetch_add(subbuckets_count as usize, Ordering::Relaxed);
@@ -420,6 +445,8 @@ impl<F: KmersTransformExecutorFactory> KmersTransform<F> {
             drop(last_info_log);
 
             extra_debug();
+
+            self.log_resplits_summary();
 
             let monitor = PHASES_TIMES_MONITOR.read();
 
