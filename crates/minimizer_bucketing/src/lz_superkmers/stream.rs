@@ -156,6 +156,8 @@ impl LzStreamRegistry {
                 for (at, block) in blocks.into_iter().enumerate() {
                     let number = chunk.first_packet + at as u64;
                     let packet = read_queue_file_packet(block, id, number, &mut bytes);
+                    #[cfg(feature = "lz-queue-capture")]
+                    super::capture::capture_queue_block(id, self.counting_params, number, &bytes);
                     queue.commit_packet(&packet);
                 }
             }

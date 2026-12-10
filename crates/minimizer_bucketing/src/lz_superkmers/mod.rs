@@ -24,6 +24,8 @@ macro_rules! stat {
 }
 
 pub mod buffer;
+#[path = "../../../../dev/minimizer_bucketing/lz_superkmers/capture.rs"]
+pub mod capture;
 pub mod counters;
 pub mod deferred;
 pub mod queue_file;

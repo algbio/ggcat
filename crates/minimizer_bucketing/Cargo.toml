@@ -34,6 +34,11 @@ typenum = "1.20.1"
 arc-swap = "1.9.3"
 crossbeam = "0.8.5"
 
+[features]
+# Writes each counting stream's queue input to the folder `GGCAT_LZ_QUEUE_CAPTURE_DIR` names, for
+# the queue replays (see `lz_superkmers::capture`).
+lz-queue-capture = []
+
 [dev-dependencies]
 # The packet setters the bucketing tests use
 simd_accel = { package = "ggcat_simd_accel", path = "../simd-accel", features = ["test-utils"] }
@@ -45,3 +50,8 @@ path = "../../dev/minimizer_bucketing/integration/bypass_compaction.rs"
 [[test]]
 name = "canonical_compaction"
 path = "../../dev/minimizer_bucketing/integration/canonical_compaction.rs"
+
+[[bench]]
+name = "lz-queue-replay"
+path = "../../dev/minimizer_bucketing/benches/lz-queue-replay.rs"
+harness = false

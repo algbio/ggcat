@@ -46,7 +46,8 @@ pub struct QueueFileFormat {
     pub version: u32,
 }
 
-const QUEUE_FILE_VERSION: u32 = 1;
+/// The version of the blocks' format (block captures record it too, see `super::capture`).
+pub const QUEUE_FILE_VERSION: u32 = 1;
 
 /// A complete chunk, its file written whole: its packets `[first_packet, first_packet +
 /// packet_count)`.

@@ -36,6 +36,7 @@ anyhow = "1.0.104"
 [features]
 detailed-stats = ["ggcat-logging/detailed-stats"]
 tunables = ["config/tunables"]
+lz-queue-capture = ["assembler/lz-queue-capture"]
 # The k-mer counters in the unitigs' headers (KC:i, km:f)
 kmer-counters = ["assembler/support_kmer_counters"]
 
