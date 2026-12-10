@@ -32,6 +32,9 @@ pub struct FastaWriterConcurrentBuffer<
     temp_buffer: Backend::SequenceTempBuffer,
     current_index: Option<u64>,
     auto_flush: bool,
+    /// The bytes of bases `seq_buf` holds before an auto flush: not its capacity, which the
+    /// reads' spare room can grow.
+    max_size: usize,
 }
 
 impl<
@@ -58,6 +61,7 @@ impl<
             temp_buffer: Backend::alloc_temp_buffer(k),
             current_index: None,
             auto_flush,
+            max_size,
         }
     }
 
@@ -86,8 +90,8 @@ impl<
     }
 
     #[inline(always)]
-    fn will_overflow(vec: &Vec<u8>, len: usize) -> bool {
-        vec.len() > 0 && (vec.len() + len > vec.capacity())
+    fn will_overflow(vec: &Vec<u8>, len: usize, max_size: usize) -> bool {
+        vec.len() > 0 && (vec.len() + len > max_size)
     }
 
     pub fn add_read(
@@ -113,7 +117,11 @@ impl<
 
         if !different_index
             && self.auto_flush
-            && Self::will_overflow(&self.seq_buf, sequence.bases_count().div_ceil(4))
+            && Self::will_overflow(
+                &self.seq_buf,
+                sequence.bases_count().div_ceil(4),
+                self.max_size,
+            )
         {
             result = Some(self.flush(indirect_file));
         }
