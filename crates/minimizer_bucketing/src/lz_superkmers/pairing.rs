@@ -1,152 +1,113 @@
-//! The pairing of a counted stream's held superkmers with their multiplicities, once its last
-//! commit is done: the blocks of its superkmer file (see [`super::files`]) of each shard of its
-//! packets become a [`PairingJob`], sent through the bucketing's [`PairingQueue`] to the compute
-//! threads, which write its superkmers to their buckets with their multiplicities, between
-//! packets.
+//! The pairing of a counting stream's held superkmers with their counts, once its last commit is
+//! done: the compute thread that takes the finished stream (see [`super::stream`]), right after its
+//! commit, reads its superkmer file (see [`super::files`]) with its counts (see
+//! [`super::counters`]) and writes each superkmer to its bucket with its multiplicity.
 //!
-//! The multiplicities are a placeholder: every superkmer is given [`PLACEHOLDER_MULTIPLICITY`].
-//! A job reads each packet's block, its records in local order, and gives each record its
-//! multiplicity.
-//!
-//! The queue is a channel. Each compute thread takes a sender and a receiver when it starts; the
-//! queue's own sender is dropped by the first thread out of its packets, as no thread can then
-//! start a commit. A thread out of its packets drops its sender, then takes the jobs left,
-//! blocking, until every sender is dropped: so all threads pair until the last job is sent. A
-//! thread waiting for a packet is woken to take a job sent meanwhile.
+//! The counts come packet after packet, from the stream's last back: the pairing sorts the
+//! file's blocks the same way, then reads the two side by side, each block's records in local
+//! order with its packet's multiplicities, also in local order, so that no table of the
+//! multiplicities is laid out. Each block must meet its packet's counts, as many as its
+//! superkmers, and every packet counted its block: checked.
 
-use super::files::{
-    PacketBlockHeader, RECORD_PREFIX_LEN, RecordHeaderDecoder, SuperkmerFileFormat,
-};
-use crossbeam::channel::{Receiver, Sender, unbounded};
+use super::counters::{StreamCounts, StreamCountsReader};
+use super::files::{PacketBlockHeader, RECORD_PREFIX_LEN, RecordHeaderDecoder};
 use parallel_processor::buckets::readers::binary_reader::{
     BinaryChunkReader, BinaryReaderChunk, ChunkedBinaryReaderIndex,
 };
 use parallel_processor::buckets::readers::lock_free_decoder::LockFreeStreamDecoder;
-use parallel_processor::execution_manager::executor::PacketsWaker;
 use parallel_processor::memory_fs::RemoveFileMode;
-use parking_lot::Mutex;
-use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 #[path = "../../../../dev/minimizer_bucketing/lz_superkmers/pairing/stats.rs"]
 mod stats;
-pub use stats::PairingJobStats;
-use stats::PairingJobTotals;
+pub use stats::PairingStats;
+use stats::PairingDiagnostics;
 
-/// The multiplicity every held superkmer is given.
-pub const PLACEHOLDER_MULTIPLICITY: u64 = 1;
+mod writer;
+pub(crate) use writer::ThreadPairing;
 
-/// A counted stream's superkmer file, written whole by its last commit.
-pub struct FinishedStreamFiles {
+/// What a counting stream leaves for its pairing once its last commit is done: its superkmer file
+/// and its counts, in memory.
+pub struct FinishedStream {
     pub stream: u64,
-    /// Its superkmer file, if it held any superkmer.
+    /// Its superkmer file, if it held any superkmer, and its counts.
     pub superkmer_file: Option<PathBuf>,
-    pub packets_per_shard: u32,
+    pub counts: StreamCounts,
+    /// The counts given, and their multiplicities summed.
+    pub counts_given: u64,
+    pub multiplicity_sum: u64,
 }
 
-/// The blocks of a shard of a stream's packets: see the module's documentation.
-pub struct PairingJob {
-    pub stream: u64,
-    pub shard: u32,
-    pub packets_per_shard: u32,
-    pub superkmer_blocks: Vec<(PacketBlockHeader, BinaryReaderChunk)>,
+/// What a compute thread's pairings reuse: a block's bytes.
+#[derive(Default)]
+pub struct PairingScratch {
+    chunk_bytes: Vec<u8>,
 }
 
-/// The jobs of a stream's file, one per shard of its packets holding any superkmer. The file is
-/// removed once the last of its jobs is done, unless `keep_files`.
-pub fn split_into_pairing_jobs(files: &FinishedStreamFiles, keep_files: bool) -> Vec<PairingJob> {
-    let stream = files.stream;
-    let Some(superkmers) = &files.superkmer_file else {
-        return Vec::new();
+/// Pairs the stream `finished`: gives each superkmer of its superkmer file to `emit_superkmer` as
+/// (its packet and local index, bucket, second bucket, multiplicity, record bytes), read through
+/// `decoder`. The superkmer file is removed once read, unless `keep_files`.
+pub fn pair_stream(
+    finished: FinishedStream,
+    keep_files: bool,
+    scratch: &mut PairingScratch,
+    decoder: &dyn RecordHeaderDecoder,
+    mut emit_superkmer: impl FnMut((u64, u32), u16, u8, u64, &[u8]),
+) -> PairingStats {
+    let FinishedStream {
+        stream,
+        superkmer_file,
+        counts,
+        counts_given,
+        ..
+    } = finished;
+    let mut stats = PairingStats::default();
+    let Some(superkmer_file) = superkmer_file else {
+        assert_eq!(counts.packet_count, 0, "stream {stream}: counts with no superkmer file");
+        return stats;
     };
     let remove = if keep_files {
         RemoveFileMode::Keep
     } else {
         RemoveFileMode::Remove { remove_fs: true }
     };
-    let shard_packets = files.packets_per_shard;
-    let mut jobs = BTreeMap::<u32, PairingJob>::new();
-    let new_job = |shard| PairingJob {
-        stream,
-        shard,
-        packets_per_shard: shard_packets,
-        superkmer_blocks: Vec::new(),
-    };
-    let index = ChunkedBinaryReaderIndex::from_file(superkmers, remove);
-    let format: SuperkmerFileFormat = index.get_data_format_info();
-    assert_eq!(format.packets_per_shard, shard_packets);
-    for block in index.into_chunks() {
-        // The file's first block, empty, has no header.
-        let Some(packet) = block.get_extra_data::<PacketBlockHeader>() else {
-            continue;
-        };
-        let shard = u32::try_from(packet.packet / shard_packets as u64)
-            .expect("a stream of more than 4 Gi shards");
-        (jobs.entry(shard))
-            .or_insert_with(|| new_job(shard))
-            .superkmer_blocks
-            .push((packet, block));
-    }
-    jobs.into_values().collect()
-}
+    let index = ChunkedBinaryReaderIndex::from_file(&superkmer_file, remove);
+    // The blocks in the counts' order: by packet, from the last. The file's first block, empty,
+    // has no packet.
+    let mut blocks: Vec<(PacketBlockHeader, BinaryReaderChunk)> = (index.into_chunks())
+        .into_iter()
+        .filter_map(|block| Some((block.get_extra_data::<PacketBlockHeader>()?, block)))
+        .collect();
+    blocks.sort_unstable_by_key(|(header, _)| std::cmp::Reverse(header.packet));
 
-/// What a compute thread's jobs reuse.
-#[derive(Default)]
-pub struct PairingScratch {
-    /// By packet of the shard, whether it has a block.
-    packet_has_block: Vec<bool>,
-    chunk_bytes: Vec<u8>,
-}
-
-/// Pairs the job `job`: gives each superkmer of its blocks to `emit_superkmer` as (its packet and
-/// local index, bucket, second bucket, multiplicity, record bytes), read through `decoder`.
-pub fn pair_shard(
-    job: PairingJob,
-    scratch: &mut PairingScratch,
-    decoder: &dyn RecordHeaderDecoder,
-    mut emit_superkmer: impl FnMut((u64, u32), u16, u8, u64, &[u8]),
-) -> PairingJobStats {
-    let PairingJob {
-        stream,
-        shard,
-        packets_per_shard: shard_packets,
-        superkmer_blocks: blocks,
-    } = job;
-    let mut stats = PairingJobStats::default();
-    let PairingScratch {
-        packet_has_block: has_block,
-        chunk_bytes: bytes,
-    } = scratch;
-
-    // Each packet's block once, in its shard.
-    let first_packet = shard as u64 * shard_packets as u64;
-    has_block.clear();
-    has_block.resize(shard_packets as usize, false);
-    for (block_header, _) in &blocks {
-        let packet = block_header.packet;
-        let offset = packet
-            .checked_sub(first_packet)
-            .filter(|&offset| offset < shard_packets as u64)
-            .unwrap_or_else(|| panic!("stream {stream}: packet {packet}'s block in shard {shard}"))
-            as usize;
-        assert!(
-            !std::mem::replace(&mut has_block[offset], true),
-            "stream {stream}: two blocks of packet {packet}"
-        );
-    }
-
+    let bytes = &mut scratch.chunk_bytes;
+    let mut reader = StreamCountsReader::new(&counts);
     for (block_header, block) in blocks {
         let PacketBlockHeader {
             packet,
             superkmer_count: count,
         } = block_header;
+        let (counted_packet, counted) = (reader.next_packet()).unwrap_or_else(|| {
+            panic!("stream {stream}: packet {packet}'s block, with no counts left")
+        });
+        // Both strictly decreasing, so a block doubled or missing, or a packet counted twice or
+        // out of order, meets the counts of another packet.
+        assert_eq!(
+            counted_packet, packet,
+            "stream {stream}: the counts of packet {counted_packet} met packet {packet}'s block"
+        );
+        assert_eq!(
+            counted, count,
+            "stream {stream}: counts of packet {packet}, of its block's superkmers"
+        );
+        stats.counts_read += counted as u64;
+
         bytes.clear();
-        let mut reader = BinaryChunkReader::<LockFreeStreamDecoder>::new(block);
-        reader.read_to_end(bytes).unwrap();
+        let mut block_reader = BinaryChunkReader::<LockFreeStreamDecoder>::new(block);
+        block_reader.read_to_end(bytes).unwrap();
         let mut at = 0;
         for local in 0..count {
             let bucket = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
@@ -157,9 +118,15 @@ pub fn pair_shard(
                 .record_byte_len;
             let record = &bytes[record_start..record_start + len];
             at = record_start + len;
-            let multiplicity = PLACEHOLDER_MULTIPLICITY;
-            emit_superkmer((packet, local), bucket, second_bucket, multiplicity, record);
-            stats.multiplicity_sum += multiplicity;
+            let multiplicity = reader.next_multiplicity();
+            emit_superkmer(
+                (packet, local),
+                bucket,
+                second_bucket,
+                multiplicity as u64,
+                record,
+            );
+            stats.multiplicity_sum += multiplicity as u64;
             stats.superkmers_paired += 1;
         }
         assert_eq!(
@@ -168,71 +135,24 @@ pub fn pair_shard(
             "stream {stream}: packet {packet}'s block holds more than {count} superkmers"
         );
     }
+    reader.finish();
+    assert_eq!(
+        stats.superkmers_paired, counts_given,
+        "stream {stream}: superkmers paired, of the counts given"
+    );
     stats
 }
 
-/// The pairing jobs of the run, see the module's documentation.
-pub struct PairingQueue {
-    shared_sender: Mutex<Option<Sender<PairingJob>>>,
-    receiver: Receiver<PairingJob>,
-    /// Wakes the compute threads waiting for a packet, so that they take the jobs.
-    packets_waker: OnceLock<PacketsWaker>,
-    pub paired_multiplicity_sum: AtomicU64,
-    diagnostics: PairingJobTotals,
+/// What the run's pairings did, summed over the compute threads: kept with `detailed-stats` only.
+#[derive(Default)]
+pub struct PairingTotals {
+    diagnostics: PairingDiagnostics,
 }
 
-impl Default for PairingQueue {
-    fn default() -> Self {
-        let (sender, receiver) = unbounded();
-        Self {
-            shared_sender: Mutex::new(Some(sender)),
-            receiver,
-            packets_waker: OnceLock::new(),
-            paired_multiplicity_sum: AtomicU64::new(0),
-            diagnostics: PairingJobTotals::default(),
-        }
-    }
-}
-
-impl PairingQueue {
-    /// A compute thread's sender, `None` once the queue's own is dropped, and its receiver.
-    pub fn clone_endpoints(&self) -> (Option<Sender<PairingJob>>, Receiver<PairingJob>) {
-        (self.shared_sender.lock().clone(), self.receiver.clone())
-    }
-
-    /// Sets what wakes the compute threads waiting for a packet: the first thread to run sets it.
-    pub fn set_packets_waker(&self, waker: PacketsWaker) {
-        let _ = self.packets_waker.set(waker);
-    }
-
-    /// Sends `job` through `sender`, waking the threads waiting for a packet.
-    pub fn send_job(&self, sender: &Sender<PairingJob>, job: PairingJob) {
-        sender.send(job).expect("the pairing queue closed");
-        if let Some(waker) = self.packets_waker.get() {
-            waker.wake_all();
-        }
-    }
-
-    /// Whether a job is waiting.
-    pub fn has_waiting_jobs(&self) -> bool {
-        !self.receiver.is_empty()
-    }
-
-    /// Drops the queue's own sender: by the first compute thread out of its packets.
-    pub fn drop_shared_sender(&self) {
-        self.shared_sender.lock().take();
-    }
-
-    /// Counts a job done, of stats `stats`, started at `started` (if timed), after the packets if
-    /// `is_tail`.
-    pub fn record_job_done(
-        &self,
-        stats: &PairingJobStats,
-        started: Option<Instant>,
-        is_tail: bool,
-    ) {
-        (self.paired_multiplicity_sum).fetch_add(stats.multiplicity_sum, Ordering::Relaxed);
-        stat!(self.diagnostics.record_job(stats, started, is_tail));
+impl PairingTotals {
+    /// Counts a stream paired, of stats `stats`, started at `started` (if timed).
+    pub fn record_stream_paired(&self, stats: &PairingStats, started: Option<Instant>) {
+        stat!(self.diagnostics.record_stream(stats, started));
     }
 }
 

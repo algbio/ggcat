@@ -1,12 +1,10 @@
-//! The held superkmers of the streams whose LZ copies are skipped and counted: each superkmer of
-//! such a stream's packet is given a verdict by the margins of the packet's skipped copies (see
-//! [`lanes`] and [`margins`]). Those the copies count through their sources are dropped; those
-//! outside every source range go to their buckets at once; the others are written to their
-//! stream's superkmer file as they are cut, and their coordinates, with the packet's skipped
-//! copies, to the packet's queue input, which goes to its stream's queue files and is committed
-//! in packet order to its stream's queue (see [`queue`], [`queue_file`], [`stream`] and
-//! [`buffer`]). Once the stream's last commit is done, its pairing writes them to their buckets
-//! with their multiplicities (see [`files`] and [`pairing`]).
+//! The held superkmers of the streams with LZ copies: when the hold condition is met, a
+//! superkmer of a tracked packet is not written to its bucket at once, but committed in packet
+//! order across compute threads, while its stream's queue tracks the skipped copies that repeat
+//! it. A counting stream's superkmers are written to its superkmer file as they are cut, and the
+//! counts its queue gives them, at the stream's end, are kept in memory; once the stream ends,
+//! its pairing writes them to their buckets with their multiplicities (see [`deferred`],
+//! [`files`], [`counters`] and [`pairing`]).
 //!
 //! Everything here is compiled once: the records are bytes, their colours encoded by the
 //! writer, which alone knows their type.
@@ -26,24 +24,29 @@ macro_rules! stat {
 }
 
 pub mod buffer;
+pub mod counters;
+pub mod deferred;
+pub mod queue_file;
 pub mod files;
 pub mod lanes;
 pub mod margins;
 pub mod pairing;
 pub mod queue;
-pub mod queue_file;
 pub mod stream;
 
-pub use buffer::{CountingParams, PrunableQueue, StreamQueue};
+#[cfg(test)]
+#[path = "../../../../dev/minimizer_bucketing/lz_superkmers/tests/mod.rs"]
+mod tests;
+
+pub use buffer::{CountingParams, FlushQueue, StreamQueue};
+pub use deferred::CountingFilesConfig;
 pub use files::RecordHeaderDecoder;
 pub use lanes::{HeldSuperkmerLanes, PacketStaging, StagedSuperkmer};
 pub use margins::Verdict;
-pub use pairing::{
-    FinishedStreamFiles, PairingJob, PairingQueue, PairingScratch, pair_shard,
-    split_into_pairing_jobs,
-};
-pub use queue::{HeldSuperkmerRef, MAX_LZ_COUNTING_BUCKETS, MAX_SUPERKMER_BUCKETS, QueueStats};
-pub use stream::{CutPacket, LzStreamRegistry};
+pub use pairing::{FinishedStream, PairingScratch, PairingTotals, pair_stream};
+pub(crate) use pairing::ThreadPairing;
+pub use queue::QueueStats;
+pub use stream::{LzStreamRegistry, QueueReplay, ReplayStepTimes, CutPacket};
 
 use crate::{MinimizerBucketingExecutorFactory, NO_STREAM_BASE, PushSequenceInfo};
 use io::concurrent::temp_reads::extra_data::{SequenceExtraDataConsecutiveCompression, TempBuffer};

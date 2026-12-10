@@ -26,9 +26,6 @@
 //! one of each. The queue keeps its superkmers whole: none is cut or removed from a run once
 //! pushed.
 
-/// The most bytes of a run's local index (a `u32` as a LEB128 varint).
-const MAX_LOCAL_INDEX_VARINT_LEN: usize = 5;
-
 /// A superkmer of a run, decoded.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunMember {
@@ -64,6 +61,18 @@ pub struct RunArena {
 }
 
 impl RunArena {
+    /// Empty, as [`Self::new`] of `k` and `m` (its codes' width theirs), capacity kept.
+    pub fn clear_for(&mut self, k: usize, m: usize) {
+        let mut bytes = std::mem::take(&mut self.bytes);
+        bytes.clear();
+        *self = Self { bytes, ..Self::new(k, m) };
+    }
+
+    /// The bytes its buffer reserves.
+    pub fn capacity_bytes(&self) -> usize {
+        self.bytes.capacity()
+    }
+
     /// An empty arena for superkmers of `k`-mers and `m`-mers, in k-mer coordinates.
     pub fn new(k: usize, m: usize) -> Self {
         Self {
@@ -109,14 +118,6 @@ impl RunArena {
         let offset = self.bytes.len();
         self.bytes.extend_from_slice(slices);
         offset
-    }
-
-    /// Whether the next superkmer pushed could reallocate: less spare capacity than its largest
-    /// write (a run's local index, escape code, 4-byte step, length code).
-    #[inline(always)]
-    pub fn next_push_may_grow(&self) -> bool {
-        let code = if self.has_two_byte_codes { 2 } else { 1 };
-        self.bytes.capacity() - self.bytes.len() < MAX_LOCAL_INDEX_VARINT_LEN + 2 * code + 4
     }
 
     /// Opens a run's slice at the arena's end: its first superkmer's local index `local_index`, as
@@ -186,6 +187,22 @@ impl RunArena {
         self.bytes.len() - before
     }
 
+    /// The first local index of the slice at `slice_start` (its run's first superkmer's; the
+    /// others' follow, one each), and the byte after it, where the codes start.
+    #[inline(always)]
+    pub fn first_local_index(&self, slice_start: u32) -> (u32, usize) {
+        let (mut at, mut first_local, mut shift) = (slice_start as usize, 0u32, 0);
+        loop {
+            let byte = self.bytes[at];
+            at += 1;
+            first_local |= ((byte & 0x7f) as u32) << shift;
+            if byte & 0x80 == 0 {
+                return (first_local, at);
+            }
+            shift += 7;
+        }
+    }
+
     /// The `code_count` codes of the slice at `slice_start`, whose first superkmer starts at half
     /// position `run_half_start`: its superkmers.
     pub fn run_members(
@@ -194,23 +211,13 @@ impl RunArena {
         code_count: usize,
         run_half_start: u64,
     ) -> RunMembers<'_> {
-        let (mut at, mut first_local, mut shift) = (slice_start as usize, 0u32, 0);
-        loop {
-            let byte = self.bytes[at];
-            at += 1;
-            first_local |= ((byte & 0x7f) as u32) << shift;
-            if byte & 0x80 == 0 {
-                break;
-            }
-            shift += 7;
-        }
+        let (first_local, at) = self.first_local_index(slice_start);
         RunMembers {
             arena: self,
             next_byte: at,
             codes_left: code_count,
             next_local_index: first_local,
-            previous_half_end: None,
-            run_half_start,
+            previous_half_end: run_half_start,
         }
     }
 }
@@ -222,9 +229,9 @@ pub struct RunMembers<'a> {
     codes_left: usize,
     /// The local index of the next superkmer: the run's first's, plus one per superkmer.
     next_local_index: u32,
-    /// The previous superkmer's half end, and the run's half start.
-    previous_half_end: Option<u64>,
-    run_half_start: u64,
+    /// The previous superkmer's half end; before the first, the run's half start (its first
+    /// superkmer has no step: it starts there).
+    previous_half_end: u64,
 }
 
 impl RunMembers<'_> {
@@ -261,12 +268,9 @@ impl Iterator for RunMembers<'_> {
             self.next_byte += 4;
             code = self.read_code();
         }
-        let half_start = match self.previous_half_end {
-            None => self.run_half_start,
-            Some(previous_end) => previous_end + step,
-        };
+        let half_start = self.previous_half_end + step;
         let half_end = half_start + code as u64;
-        self.previous_half_end = Some(half_end);
+        self.previous_half_end = half_end;
         let (start, end) = (half_start / 2, (half_end + 1) / 2);
         Some(RunMember {
             start_kmer: start,

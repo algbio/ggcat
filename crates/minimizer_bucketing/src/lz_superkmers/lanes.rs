@@ -21,8 +21,6 @@ use super::files::append_superkmer_record;
 use super::margins::{
     CopyEdges, LaneMarginWalk, MarginSuperkmer, PacketCopies, SuperkmerEndKind, Verdict,
 };
-#[cfg(test)]
-use super::queue::HeldSuperkmerRef;
 use super::queue::block::PacketQueueBlockBuilder;
 use hashes::simd::SIMD_LANES;
 use io::simd::CopyDestination;
@@ -117,7 +115,7 @@ impl PacketStaging {
         &mut self.copy_edges
     }
 
-    /// Each staged superkmer's first base, length and reference, in order (tests).
+    /// Each staged superkmer's first base, length, bucket and local index, in order (tests).
     #[cfg(test)]
     pub(super) fn test_staged_superkmer_refs(&self) -> Vec<(u64, u32, HeldSuperkmerRef)> {
         (self.superkmers.iter().enumerate())
@@ -130,6 +128,15 @@ impl PacketStaging {
             })
             .collect()
     }
+}
+
+/// A held superkmer as its packet cut it (tests): its bucket, and its local index, among the
+/// superkmers its packet held, in the order they were cut.
+#[cfg(test)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HeldSuperkmerRef {
+    pub bucket: u16,
+    pub local_index: u32,
 }
 
 /// One lane's superkmers of the packet written to the superkmer file: their records, as the file

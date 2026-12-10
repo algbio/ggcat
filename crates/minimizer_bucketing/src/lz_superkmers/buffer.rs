@@ -1,16 +1,20 @@
 //! A stream's queue of superkmers and ranges that tracks its skipped copies (see [`super::queue`]).
 //! The superkmers themselves are in their stream's superkmer file, deferred: the queue keeps
-//! their positions and local indices only.
+//! their positions and local indices only, and gives each its multiplicity once, at the stream's
+//! end.
 //!
 //! [`StreamQueue`] is what a counting stream's commits do to it (see [`super::stream`]): each
-//! packet's queue input, encoded where the packet was cut ([`build_queue_block`]), pushed in
-//! stream order. No prune yet: the queue is dropped at the stream's end, and the stream's
-//! superkmers get their multiplicities from the pairing's placeholder (see [`super::pairing`]).
+//! packet's queue input pushed in stream order, then, at the stream's end, the flush. Nothing
+//! leaves the queue before the flush: the stream's limits bound what it holds (see
+//! `io::simd::LzStreamLimits`).
 
+use super::counters::{StreamCountWriter, StreamCounts};
+use super::deferred::StreamCountRouter;
 use super::lanes::{PacketStaging, StagedSuperkmer};
 use super::margins::CopyEdges;
-use super::pairing::FinishedStreamFiles;
+use super::pairing::FinishedStream;
 use super::queue::block::{PacketQueueBlock, PacketQueueBlockBuilder};
+use super::queue::flush::{self, CountTarget};
 use super::queue::{PushedSuperkmer, Queue, QueueStats, SkippedCopy};
 use super::stream::{CutPacket, StreamCommitTimes};
 use io::simd::{CopyDestination, LZ_STREAM_MAX_BASES};
@@ -27,17 +31,18 @@ pub struct CountingParams {
     pub first_extra_bucket: usize,
 }
 
-/// The held superkmers of one stream, see the module's documentation.
+/// The held superkmers of one stream: its queue, taken from the thread's pool by the stream's
+/// first packet (see [`Queue::pooled`]) and given back to it by the flush.
 #[derive(Default)]
-pub struct PrunableQueue {
-    /// Made by the first packet of a counting stream.
+pub struct FlushQueue {
+    /// Taken by the first packet of a counting stream.
     lz_queue: Option<Queue>,
     /// Superkmers ever pushed.
     superkmers_pushed: u64,
     pub stats: QueueStats,
 }
 
-impl PrunableQueue {
+impl FlushQueue {
     pub fn new() -> Self {
         Self::default()
     }
@@ -64,66 +69,45 @@ impl PrunableQueue {
             .map_or(0, |queue| queue.arena_byte_len_and_capacity().1)
     }
 
-    /// A packet of a stream counting with `counting_params` begins: its superkmers and copies
-    /// follow.
-    #[inline]
-    pub fn begin_packet(&mut self, counting_params: CountingParams) {
+    /// A packet's queue input, encoded where it was cut (see [`super::queue::block`]), of a
+    /// stream counting with `counting_params`.
+    pub fn push_block(&mut self, counting_params: CountingParams, block: &PacketQueueBlock) {
         let queue = self
             .lz_queue
-            .get_or_insert_with(|| Queue::new(counting_params.k, counting_params.m));
-        queue.begin_packet();
-        stat!(self.stats.packets_committed += 1);
-    }
-
-    /// The superkmer `superkmer` the stream wrote, in stream order.
-    #[inline(always)]
-    pub fn push_superkmer(&mut self, superkmer: &PushedSuperkmer) {
-        self.superkmers_pushed += 1;
-        self.queue_mut().push_superkmer(superkmer);
-        stat!(self.stats.superkmers_pushed += 1);
-    }
-
-    /// The skipped copy `copy`, before the first superkmer at or after its skip.
-    #[inline(always)]
-    pub fn push_skipped_copy(&mut self, copy: &SkippedCopy) {
-        self.queue_mut().push_range(copy);
-        stat!(self.stats.ranges_pushed += 1);
-    }
-
-    /// A packet's queue input, encoded where it was cut (see [`super::queue::block`]).
-    pub fn push_block(&mut self, block: &PacketQueueBlock) {
+            .get_or_insert_with(|| Queue::pooled(counting_params.k, counting_params.m));
         let superkmers = block.superkmer_count() as u64;
         self.superkmers_pushed += superkmers;
-        self.queue_mut().push_block(block);
+        queue.push_block(block);
         stat!({
-            self.stats.superkmers_pushed += superkmers;
-            self.stats.ranges_pushed += block.range_count() as u64;
-        });
-    }
-
-    #[inline(always)]
-    fn queue_mut(&mut self) -> &mut Queue {
-        self.lz_queue.as_mut().expect("a push outside a packet")
-    }
-
-    /// The open packet ends.
-    pub fn end_packet(&mut self) {
-        let Some(queue) = &mut self.lz_queue else {
-            return;
-        };
-        queue.end_packet();
-        stat!({
-            let elements = queue.elements().len() as u64;
-            self.stats.max_elements_at_packet_end =
-                self.stats.max_elements_at_packet_end.max(elements);
-            self.stats.max_run_arena_capacity_bytes = (self.stats.max_run_arena_capacity_bytes)
+            let stats = &mut self.stats;
+            stats.packets_committed += 1;
+            stats.superkmers_pushed += superkmers;
+            stats.ranges_pushed += block.range_count() as u64;
+            stats.max_elements_at_packet_end =
+                (stats.max_elements_at_packet_end).max(queue.elements().len() as u64);
+            stats.max_run_arena_capacity_bytes = (stats.max_run_arena_capacity_bytes)
                 .max(queue.arena_byte_len_and_capacity().1 as u64);
         });
     }
 
-    /// The stream ends: the queue is dropped (no prune gives its superkmers their counts yet).
-    pub fn drop_queue(&mut self) {
-        self.lz_queue = None;
+    /// The flush (see [`flush::flush_queue`]), at the stream's end: every superkmer is given its
+    /// multiplicity, to `target`, run by run from the queue's end back. The queue goes back to
+    /// the thread's pool.
+    pub fn flush(&mut self, target: &mut impl CountTarget) {
+        let Some(mut queue) = self.lz_queue.take() else {
+            return;
+        };
+        let started = super::STATS_ENABLED.then(Instant::now);
+        let flushed = flush::flush_queue::<{ super::STATS_ENABLED }>(&mut queue, target);
+        queue.return_to_pool();
+        stat!({
+            let nanos = started.map_or(0, |started| started.elapsed().as_nanos() as u64);
+            let stats = &mut self.stats;
+            stats.flush_counted_superkmers += flushed.superkmers_given;
+            stats.flush_nanos += nanos;
+            stats.multiplicity_sum += flushed.multiplicity_sum;
+            stats.multiplicity_max = stats.multiplicity_max.max(flushed.multiplicity_max);
+        });
     }
 }
 
@@ -131,55 +115,67 @@ impl PrunableQueue {
 /// holds it (see [`super::stream`]).
 pub struct StreamQueue {
     stream_id: u64,
-    pub(super) lz_queue: PrunableQueue,
+    pub(super) lz_queue: FlushQueue,
     counting_params: CountingParams,
-    /// The packets of each pairing shard of its superkmer file.
-    packets_per_shard: u32,
+    /// The counts the queue gives, named by packet and local index (see [`super::deferred`]).
+    pub(super) deferral: StreamCountRouter,
     /// Where the base range of the last packet committed ends.
     last_packet_end_base: u64,
     pub(super) is_ended: bool,
+    /// Once the stream ends: its counts, the counts given and their multiplicities, summed.
+    final_counts: Option<(StreamCounts, u64, u64)>,
     /// Where its commits spent their time.
     pub(super) commit_times: StreamCommitTimes,
 }
 
 impl StreamQueue {
-    /// The queue of stream `stream_id`, counting with `counting_params`, its superkmer file
-    /// paired in shards of `packets_per_shard` packets.
-    pub fn new(stream_id: u64, counting_params: CountingParams, packets_per_shard: u32) -> Self {
+    /// The queue of stream `stream_id`, counting with `counting_params`.
+    pub fn new(stream_id: u64, counting_params: CountingParams) -> Self {
+        let deferral = StreamCountRouter::new(StreamCountWriter::new());
         Self {
             stream_id,
-            lz_queue: PrunableQueue::new(),
+            lz_queue: FlushQueue::new(),
             counting_params,
-            packets_per_shard,
+            deferral,
             last_packet_end_base: 0,
             is_ended: false,
+            final_counts: None,
             commit_times: StreamCommitTimes::default(),
         }
     }
 
-    /// Commits `packet`, the stream's next: its superkmers and copies to the queue; at the
-    /// stream's end, the queue is dropped.
+    /// Commits `packet`, the stream's next: its superkmers and copies to the queue, then at the
+    /// stream's end the flush.
     pub fn commit_packet(&mut self, packet: &CutPacket) {
         let started = ggcat_logging::STATS.then(Instant::now);
         self.push_packet(packet);
+        let flush_started = ggcat_logging::STATS.then(Instant::now);
         if packet.packet_info.stream_end {
-            self.lz_queue.drop_queue();
-            self.is_ended = true;
+            self.end_stream();
         }
-        // No prune yet: its time is none.
-        let prune_started = ggcat_logging::STATS.then(Instant::now);
-        stat!(self.commit_times.record_commit(started, prune_started));
+        stat!(self.commit_times.record_commit(started, flush_started));
     }
 
-    /// Once the stream ended: its files, its superkmer file `superkmer_file` (if it held any), for
-    /// their pairing.
-    pub fn take_finished_files(&mut self, superkmer_file: Option<PathBuf>) -> FinishedStreamFiles {
-        assert!(self.is_ended, "files of a stream not ended");
-        FinishedStreamFiles {
+    /// Once the stream ended: what it leaves for its pairing, its superkmer file `superkmer_file`
+    /// (if it held any) and its counts.
+    pub fn take_finished_stream(&mut self, superkmer_file: Option<PathBuf>) -> FinishedStream {
+        let (counts, counts_given, multiplicity_sum) = self
+            .final_counts
+            .take()
+            .expect("a stream not ended");
+        FinishedStream {
             stream: self.stream_id,
             superkmer_file,
-            packets_per_shard: self.packets_per_shard,
+            counts,
+            counts_given,
+            multiplicity_sum,
         }
+    }
+
+    /// Once the stream ended: the counts given and their multiplicities, summed (until it is
+    /// taken, see [`Self::take_finished_stream`]).
+    pub fn counts_given(&self) -> Option<(u64, u64)> {
+        (self.final_counts.as_ref()).map(|&(_, given, multiplicity_sum)| (given, multiplicity_sum))
     }
 
     /// The first step of [`Self::commit_packet`]: the packet's queue input, encoded where it was
@@ -198,10 +194,17 @@ impl StreamQueue {
             self.stream_id
         );
         self.last_packet_end_base = info.base_range.end;
-        let buffer = &mut self.lz_queue;
-        buffer.begin_packet(self.counting_params);
-        buffer.push_block(block);
-        buffer.end_packet();
+        if let Some((first, last)) = block.superkmer_start_bases() {
+            (self.deferral).record_pushed_packet(info.packet, first, last, block.superkmer_count());
+        }
+        self.lz_queue.push_block(self.counting_params, block);
+    }
+
+    /// At the stream's end: the flush gives every count, kept for the stream's pairing.
+    pub(super) fn end_stream(&mut self) {
+        self.lz_queue.flush(&mut self.deferral);
+        self.final_counts = Some(self.deferral.take_counts());
+        self.is_ended = true;
     }
 }
 

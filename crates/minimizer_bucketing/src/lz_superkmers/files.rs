@@ -34,13 +34,6 @@ pub struct PacketBlockHeader {
     pub superkmer_count: u32,
 }
 
-/// The format information of a superkmer file: the packets of each of its stream's pairing
-/// shards, as its count file has them.
-#[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SuperkmerFileFormat {
-    pub packets_per_shard: u32,
-}
-
 /// The decoder of the held superkmers' bucket record headers, which the pairing, not generic,
 /// needs to read a superkmer file's records: see [`crate::deduplicator::WideRecordSerializer`].
 pub trait RecordHeaderDecoder: Send + Sync {
@@ -67,18 +60,15 @@ pub fn append_superkmer_record(
 pub struct SuperkmerFileWriter {
     folder: PathBuf,
     stream: u64,
-    packets_per_shard: u32,
     file_writer: Mutex<Option<LockFreeBinaryWriter>>,
 }
 
 impl SuperkmerFileWriter {
-    /// The superkmer file of stream `stream`, in `folder`, paired by shards of `packets_per_shard`
-    /// packets.
-    pub fn new(folder: &Path, stream: u64, packets_per_shard: u32) -> Self {
+    /// The superkmer file of stream `stream`, in `folder`.
+    pub fn new(folder: &Path, stream: u64) -> Self {
         Self {
             folder: folder.to_path_buf(),
             stream,
-            packets_per_shard,
             file_writer: Mutex::new(None),
         }
     }
@@ -107,9 +97,7 @@ impl SuperkmerFileWriter {
                     LockFreeBinaryWriter::CHECKPOINT_SIZE_UNLIMITED,
                 ),
                 self.stream as usize,
-                &SuperkmerFileFormat {
-                    packets_per_shard: self.packets_per_shard,
-                },
+                &(),
             )
         });
         // Under the file's lock: a block's header and its records are one block, the checkpoints

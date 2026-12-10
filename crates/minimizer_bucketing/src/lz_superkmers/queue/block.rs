@@ -70,7 +70,7 @@ impl PacketQueueBlock {
         }
         out.reserve(self.elements.len() * 16 + self.arena_bytes.len());
         for element in &self.elements {
-            out.extend_from_slice(&element.start_split_post_delta.to_le_bytes());
+            out.extend_from_slice(&element.start_and_split_flags.to_le_bytes());
             out.extend_from_slice(&element.kind_and_lengths.to_le_bytes());
             out.extend_from_slice(&element.source_delta_or_slice_start.to_le_bytes());
         }
@@ -90,7 +90,7 @@ impl PacketQueueBlock {
         });
         let elements = (cursor.take(element_count * 16).chunks_exact(16))
             .map(|element| QueueElement {
-                start_split_post_delta: u64::from_le_bytes(element[..8].try_into().unwrap()),
+                start_and_split_flags: u64::from_le_bytes(element[..8].try_into().unwrap()),
                 kind_and_lengths: u32::from_le_bytes(element[8..12].try_into().unwrap()),
                 source_delta_or_slice_start: u32::from_le_bytes(element[12..].try_into().unwrap()),
             })
@@ -131,7 +131,7 @@ impl<'a> ByteCursor<'a> {
 
 /// The run being filled, written to its element when it closes (at a range, the block's end, or
 /// the next run): one write per run, not per superkmer. Its element is pushed when it opens;
-/// until it closes, the element's span, size, slice length and last edge flag are stale.
+/// until it closes, the element's span and superkmer count are stale.
 #[derive(Default, Clone)]
 struct OpenRun {
     /// Its superkmers, 0 when none is open: the next superkmer opens a run.
@@ -141,10 +141,6 @@ struct OpenRun {
     max_end_kmer: u64,
     /// Its last superkmer's half end: the next one's half start is coded from it.
     last_half_end: u64,
-    /// Its slice's first byte in the arena.
-    arena_slice_start: usize,
-    /// Whether its last superkmer is one k-mer split at its first end.
-    last_edge_split_flag: bool,
     /// Whether its last superkmer's last k-mer is split (the run's last end).
     is_last_kmer_split: bool,
     /// Its last superkmer's local index: the next one's is the one after (checked).
@@ -205,7 +201,6 @@ impl PacketQueueBlockBuilder {
             2 * start + split.0 as u64,
             2 * (start + len) - split.1 as u64,
         );
-        let one_kmer = len == 1;
         self.superkmer_count += 1;
         self.superkmer_start_bases = Some(match self.superkmer_start_bases {
             None => (start, start),
@@ -233,7 +228,6 @@ impl PacketQueueBlockBuilder {
                 self.arena
                     .push_superkmer(Some(open.last_half_end), half);
             }
-            open.last_edge_split_flag = one_kmer && split.0;
             open.is_last_kmer_split = split.1;
             open.superkmer_count += 1;
             open.max_end_kmer = end;
@@ -242,20 +236,14 @@ impl PacketQueueBlockBuilder {
         }
         self.close_open_run();
         let slice_start = self.arena.byte_len();
-        let written = self.arena.push_first_local_index(superkmer.local_index)
-            + self.arena.push_superkmer(None, half);
-        let edge_flags = (one_kmer && split.1, one_kmer && split.0);
-        self.elements.push(
-            QueueElement::new_run(start, len, slice_start, written, edge_flags)
-                .with_split_flags(split),
-        );
+        self.arena.push_first_local_index(superkmer.local_index);
+        self.arena.push_superkmer(None, half);
+        self.elements.push(QueueElement::new_run(start, len, slice_start).with_split_flags(split));
         self.open_run = OpenRun {
             superkmer_count: 1,
             start_kmer: start,
             max_end_kmer: start + len,
             last_half_end: half.1,
-            arena_slice_start: slice_start,
-            last_edge_split_flag: edge_flags.1,
             is_last_kmer_split: split.1,
             last_local_index: superkmer.local_index,
         };
@@ -281,20 +269,15 @@ impl PacketQueueBlockBuilder {
         self.range_count += 1;
     }
 
-    /// Writes the open run, if any, to its element (the last one): its span, superkmers, slice
-    /// length and last edge flag. No run is open afterwards.
+    /// Writes the open run, if any, to its element (the last one): its span and superkmers, and
+    /// its last end's split flag. No run is open afterwards.
     #[inline(always)]
     fn close_open_run(&mut self) {
         let open = &mut self.open_run;
         if open.superkmer_count > 1 {
             let run = self.elements.last_mut().expect("the open run's element");
-            run.write_closed_run(
-                open.max_end_kmer - open.start_kmer,
-                open.superkmer_count,
-                self.arena.byte_len() - open.arena_slice_start,
-                open.last_edge_split_flag,
-            );
-            run.start_split_post_delta = run.start_split_post_delta & !HEAD_LAST_KMER_SPLIT_BIT
+            run.write_closed_run(open.max_end_kmer - open.start_kmer, open.superkmer_count);
+            run.start_and_split_flags = run.start_and_split_flags & !HEAD_LAST_KMER_SPLIT_BIT
                 | if open.is_last_kmer_split {
                     HEAD_LAST_KMER_SPLIT_BIT
                 } else {

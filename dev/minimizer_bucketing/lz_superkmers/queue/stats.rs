@@ -11,17 +11,9 @@ pub struct QueueStats {
     /// The most elements the queue held at a packet's end, and its run arena's largest capacity.
     pub max_elements_at_packet_end: u64,
     pub max_run_arena_capacity_bytes: u64,
-    /// The prunes during the stream, those the arena's rule asked for, the elements they removed
-    /// and kept (summed), the superkmers they gave their multiplicities, and their time.
-    pub prune_count: u64,
-    pub arena_rule_prune_count: u64,
-    pub prune_removed_elements: u64,
-    pub prune_kept_elements: u64,
-    pub prune_counted_superkmers: u64,
-    pub prune_nanos: u64,
-    /// The prune at the stream's end: the superkmers it gave theirs, and its time.
-    pub final_sweep_counted_superkmers: u64,
-    pub final_sweep_nanos: u64,
+    /// The flush at the stream's end: the superkmers it gave their multiplicities, and its time.
+    pub flush_counted_superkmers: u64,
+    pub flush_nanos: u64,
     /// Every multiplicity given, summed, and the largest.
     pub multiplicity_sum: u64,
     pub multiplicity_max: u64,
@@ -38,14 +30,8 @@ impl QueueStats {
         self.max_run_arena_capacity_bytes = self
             .max_run_arena_capacity_bytes
             .max(other.max_run_arena_capacity_bytes);
-        self.prune_count += other.prune_count;
-        self.arena_rule_prune_count += other.arena_rule_prune_count;
-        self.prune_removed_elements += other.prune_removed_elements;
-        self.prune_kept_elements += other.prune_kept_elements;
-        self.prune_counted_superkmers += other.prune_counted_superkmers;
-        self.prune_nanos += other.prune_nanos;
-        self.final_sweep_counted_superkmers += other.final_sweep_counted_superkmers;
-        self.final_sweep_nanos += other.final_sweep_nanos;
+        self.flush_counted_superkmers += other.flush_counted_superkmers;
+        self.flush_nanos += other.flush_nanos;
         self.multiplicity_sum += other.multiplicity_sum;
         self.multiplicity_max = self.multiplicity_max.max(other.multiplicity_max);
     }

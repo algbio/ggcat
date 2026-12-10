@@ -7,19 +7,22 @@
 //! chunk is left behind. Nothing waits for the commits: a packet is in its chunk's file once cut.
 
 use super::buffer::{CountingParams, StreamQueue, build_queue_block};
+use super::deferred::CountingFilesConfig;
 use super::files::SuperkmerFileWriter;
 use super::lanes::PacketStaging;
-use super::pairing::FinishedStreamFiles;
+use super::pairing::FinishedStream;
 use super::queue::block::{PacketQueueBlock, PacketQueueBlockBuilder};
 use super::queue_file::{QueueChunkFiles, read_chunk_blocks, read_queue_file_packet};
 use io::simd::{CopyDestination, LzPacketInfo};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[path = "../../../../dev/minimizer_bucketing/lz_superkmers/stream/replay.rs"]
+mod replay;
 #[path = "../../../../dev/minimizer_bucketing/lz_superkmers/stream/stats.rs"]
 mod stats;
+pub use replay::{QueueReplay, ReplayStepTimes};
 pub(super) use stats::StreamCommitTimes;
 
 /// A packet of a counting stream as cut: its stamp, and its queue input, encoded where it was cut
@@ -60,29 +63,26 @@ struct CountingStream {
 pub struct LzStreamRegistry {
     streams: Mutex<FxHashMap<u64, Arc<CountingStream>>>,
     pub counting_params: CountingParams,
-    /// Where the streams write their superkmer files and queue inputs, and the packets of each
-    /// pairing shard.
-    folder: PathBuf,
-    packets_per_shard: u32,
+    /// Where the streams write their superkmers and queue inputs (their counts stay in memory).
+    files_config: CountingFilesConfig,
     /// The packets of a chunk of a stream's queue files
     /// ([`config::LZ_QUEUE_FILE_CHUNK_PACKETS`]).
     queue_file_chunk_packets: u64,
-    /// The files of the streams ended, waiting for their pairing jobs.
-    finished_files: Mutex<Vec<FinishedStreamFiles>>,
+    /// The streams ended, waiting for their pairing (by the thread that ends each, right after
+    /// its commit).
+    finished_streams: Mutex<Vec<FinishedStream>>,
     stats: stats::StreamRegistryStats,
 }
 
 impl LzStreamRegistry {
-    /// Streams counting with `counting_params`, their files in `folder`, paired in shards of
-    /// `packets_per_shard` packets.
-    pub fn new(counting_params: CountingParams, folder: &Path, packets_per_shard: u32) -> Self {
+    /// Streams counting with `counting_params`, their files as `files_config` says.
+    pub fn new(counting_params: CountingParams, files_config: CountingFilesConfig) -> Self {
         Self {
             streams: Mutex::default(),
             counting_params,
-            folder: folder.to_path_buf(),
-            packets_per_shard,
+            files_config,
             queue_file_chunk_packets: *config::LZ_QUEUE_FILE_CHUNK_PACKETS,
-            finished_files: Mutex::default(),
+            finished_streams: Mutex::default(),
             stats: stats::StreamRegistryStats::default(),
         }
     }
@@ -96,22 +96,15 @@ impl LzStreamRegistry {
 
     /// The stream of id `stream_id`, made if it is its first packet.
     fn get_stream_or_insert(&self, stream_id: u64) -> Arc<CountingStream> {
+        let files = &self.files_config;
         let mut streams = self.streams.lock();
         (streams.entry(stream_id))
             .or_insert_with(|| {
                 Arc::new(CountingStream {
-                    lz_queue: Mutex::new(StreamQueue::new(
-                        stream_id,
-                        self.counting_params,
-                        self.packets_per_shard,
-                    )),
-                    superkmer_file: SuperkmerFileWriter::new(
-                        &self.folder,
-                        stream_id,
-                        self.packets_per_shard,
-                    ),
+                    lz_queue: Mutex::new(StreamQueue::new(stream_id, self.counting_params)),
+                    superkmer_file: SuperkmerFileWriter::new(&files.folder, stream_id),
                     queue_files: QueueChunkFiles::new(
-                        &self.folder,
+                        &files.folder,
                         stream_id,
                         self.queue_file_chunk_packets,
                     ),
@@ -169,9 +162,9 @@ impl LzStreamRegistry {
             if queue.is_ended {
                 stat!(self.record_ended_stream(id, &queue));
                 // Every packet is cut by now, its superkmer block written before its queue block.
-                let files = queue.take_finished_files(stream.superkmer_file.close_file());
+                let finished = queue.take_finished_stream(stream.superkmer_file.close_file());
                 drop(queue);
-                self.finished_files.lock().push(files);
+                self.finished_streams.lock().push(finished);
                 self.streams.lock().remove(&id);
                 return;
             }
@@ -183,9 +176,9 @@ impl LzStreamRegistry {
         }
     }
 
-    /// Takes the files of the streams ended since the last call, for their pairing.
-    pub fn take_finished_files(&self) -> Vec<FinishedStreamFiles> {
-        std::mem::take(&mut *self.finished_files.lock())
+    /// Takes the streams ended since the last call, for their pairing.
+    pub fn take_finished_streams(&self) -> Vec<FinishedStream> {
+        std::mem::take(&mut *self.finished_streams.lock())
     }
 
     pub fn has_no_open_streams(&self) -> bool {

@@ -12,27 +12,27 @@ pub struct StreamCommitTimes {
     pub packets_committed: u64,
     /// Every commit, whole.
     pub commit_time: Duration,
-    /// The prunes.
-    pub prune_time: Duration,
+    /// The flush, at the stream's end.
+    pub flush_time: Duration,
     /// When the first commit started, and the last ended.
     pub first_commit_start: Option<Instant>,
     pub last_commit_end: Option<Instant>,
 }
 
 impl StreamCommitTimes {
-    /// A commit started at `commit_started`, whose prune started at `prune_started`, ended now:
-    /// both timed with `detailed-stats` only.
+    /// A commit started at `commit_started`, whose flush (if any) started at `flush_started`,
+    /// ended now: both timed with `detailed-stats` only.
     pub fn record_commit(
         &mut self,
         commit_started: Option<Instant>,
-        prune_started: Option<Instant>,
+        flush_started: Option<Instant>,
     ) {
-        let (Some(started), Some(prune_started)) = (commit_started, prune_started) else {
+        let (Some(started), Some(flush_started)) = (commit_started, flush_started) else {
             return;
         };
         let ended = Instant::now();
         self.first_commit_start.get_or_insert(started);
-        self.prune_time += ended - prune_started;
+        self.flush_time += ended - flush_started;
         self.packets_committed += 1;
         self.commit_time += ended - started;
         self.last_commit_end = Some(ended);
@@ -41,15 +41,15 @@ impl StreamCommitTimes {
     fn add_totals_from(&mut self, other: &Self) {
         self.packets_committed += other.packets_committed;
         self.commit_time += other.commit_time;
-        self.prune_time += other.prune_time;
+        self.flush_time += other.flush_time;
     }
 
     fn format_summary(&self) -> String {
         format!(
-            "{:.2} s over {} packets (prune {:.2} s)",
+            "{:.2} s over {} packets (flush {:.2} s)",
             self.commit_time.as_secs_f64(),
             self.packets_committed,
-            self.prune_time.as_secs_f64()
+            self.flush_time.as_secs_f64()
         )
     }
 }
@@ -159,7 +159,7 @@ impl LzStreamRegistry {
             queue.max_run_arena_capacity_bytes,
             times.format_summary(),
             longest.format_summary(),
-            format_prune_summary(&queue),
+            format_flush_summary(&queue),
         );
     }
 
@@ -190,35 +190,28 @@ impl LzStreamRegistry {
         };
         ggcat_logging::info!(
             "LZ stream {}: {} packets committed from {:.2} s to {:.2} s, busy {:.2} s \
-             (prune {:.2} s); {} superkmers, {} destinations, peak {} elements, arena {} bytes; {}",
+             (flush {:.2} s); {} superkmers, {} destinations, peak {} elements, arena {} bytes; {}",
             stream,
             stream_queue.commit_times.packets_committed,
             at(stream_queue.commit_times.first_commit_start),
             at(stream_queue.commit_times.last_commit_end),
             stream_queue.commit_times.commit_time.as_secs_f64(),
-            stream_queue.commit_times.prune_time.as_secs_f64(),
+            stream_queue.commit_times.flush_time.as_secs_f64(),
             queue.superkmers_pushed,
             queue.ranges_pushed,
             queue.max_elements_at_packet_end,
             queue.max_run_arena_capacity_bytes,
-            format_prune_summary(&queue),
+            format_flush_summary(&queue),
         );
     }
 }
 
-/// The prunes of `queue_stats`'s statistics, described.
-fn format_prune_summary(queue_stats: &QueueStats) -> String {
+/// The flushes of `queue_stats`'s statistics, described.
+fn format_flush_summary(queue_stats: &QueueStats) -> String {
     format!(
-        "prunes {} ({} for the arena): {} elements removed, {} kept, {} superkmers given, {:.2} s; \
-         the last prune: {} superkmers, {:.2} s; multiplicities {}, largest {}",
-        queue_stats.prune_count,
-        queue_stats.arena_rule_prune_count,
-        queue_stats.prune_removed_elements,
-        queue_stats.prune_kept_elements,
-        queue_stats.prune_counted_superkmers,
-        queue_stats.prune_nanos as f64 * 1e-9,
-        queue_stats.final_sweep_counted_superkmers,
-        queue_stats.final_sweep_nanos as f64 * 1e-9,
+        "flushes: {} superkmers given, {:.2} s; multiplicities {}, largest {}",
+        queue_stats.flush_counted_superkmers,
+        queue_stats.flush_nanos as f64 * 1e-9,
         queue_stats.multiplicity_sum,
         queue_stats.multiplicity_max,
     )
