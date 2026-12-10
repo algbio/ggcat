@@ -452,7 +452,7 @@ pub struct FlushSummary {
     pub multiplicity_max: u64,
 }
 
-/// The flush's buffers, kept by the queue from flush to flush (see [`Queue::pooled`]): cleared
+/// The flush's buffers, kept by the queue from flush to flush (see [`super::QueuePool`]): cleared
 /// when a flush starts, their capacities kept.
 pub struct FlushBuffers {
     buckets: RequestBuckets,

@@ -15,10 +15,11 @@ use super::margins::CopyEdges;
 use super::pairing::FinishedStream;
 use super::queue::block::{PacketQueueBlock, PacketQueueBlockBuilder};
 use super::queue::flush::{self, CountTarget};
-use super::queue::{PushedSuperkmer, Queue, QueueStats, SkippedCopy};
+use super::queue::{PushedSuperkmer, Queue, QueuePool, QueueStats, SkippedCopy};
 use super::stream::{CutPacket, StreamCommitTimes};
 use io::simd::{CopyDestination, LZ_STREAM_MAX_BASES};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// What a stream counting its skipped copies needs to filter its margins' superkmers: the
@@ -31,20 +32,25 @@ pub struct CountingParams {
     pub first_extra_bucket: usize,
 }
 
-/// The held superkmers of one stream: its queue, taken from the thread's pool by the stream's
-/// first packet (see [`Queue::pooled`]) and given back to it by the flush.
-#[derive(Default)]
+/// The held superkmers of one stream: its queue, taken from the run's pool by the stream's first
+/// packet (see [`QueuePool`]) and given back to it by the flush.
 pub struct FlushQueue {
     /// Taken by the first packet of a counting stream.
     lz_queue: Option<Queue>,
+    pool: Arc<QueuePool>,
     /// Superkmers ever pushed.
     superkmers_pushed: u64,
     pub stats: QueueStats,
 }
 
 impl FlushQueue {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(pool: Arc<QueuePool>) -> Self {
+        Self {
+            lz_queue: None,
+            pool,
+            superkmers_pushed: 0,
+            stats: QueueStats::default(),
+        }
     }
 
     pub fn superkmers_pushed(&self) -> u64 {
@@ -72,9 +78,9 @@ impl FlushQueue {
     /// A packet's queue input, encoded where it was cut (see [`super::queue::block`]), of a
     /// stream counting with `counting_params`.
     pub fn push_block(&mut self, counting_params: CountingParams, block: &PacketQueueBlock) {
-        let queue = self
-            .lz_queue
-            .get_or_insert_with(|| Queue::pooled(counting_params.k, counting_params.m));
+        let pool = &self.pool;
+        let queue = (self.lz_queue)
+            .get_or_insert_with(|| pool.take(counting_params.k, counting_params.m));
         let superkmers = block.superkmer_count() as u64;
         self.superkmers_pushed += superkmers;
         queue.push_block(block);
@@ -92,14 +98,14 @@ impl FlushQueue {
 
     /// The flush (see [`flush::flush_queue`]), at the stream's end: every superkmer is given its
     /// multiplicity, to `target`, run by run from the queue's end back. The queue goes back to
-    /// the thread's pool.
+    /// the run's pool.
     pub fn flush(&mut self, target: &mut impl CountTarget) {
         let Some(mut queue) = self.lz_queue.take() else {
             return;
         };
         let started = super::STATS_ENABLED.then(Instant::now);
         let flushed = flush::flush_queue::<{ super::STATS_ENABLED }>(&mut queue, target);
-        queue.return_to_pool();
+        self.pool.give(queue);
         stat!({
             let nanos = started.map_or(0, |started| started.elapsed().as_nanos() as u64);
             let stats = &mut self.stats;
@@ -129,12 +135,12 @@ pub struct StreamQueue {
 }
 
 impl StreamQueue {
-    /// The queue of stream `stream_id`, counting with `counting_params`.
-    pub fn new(stream_id: u64, counting_params: CountingParams) -> Self {
+    /// The queue of stream `stream_id`, counting with `counting_params`, taken from `pool`.
+    pub fn new(stream_id: u64, counting_params: CountingParams, pool: Arc<QueuePool>) -> Self {
         let deferral = StreamCountRouter::new(StreamCountWriter::new());
         Self {
             stream_id,
-            lz_queue: FlushQueue::new(),
+            lz_queue: FlushQueue::new(pool),
             counting_params,
             deferral,
             last_packet_end_base: 0,

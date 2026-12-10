@@ -28,7 +28,7 @@ impl QueueReplay {
     /// A replay of a stream counting with `counting`.
     pub fn new(counting: CountingParams) -> Self {
         Self {
-            stream_queue: StreamQueue::new(0, counting),
+            stream_queue: StreamQueue::new(0, counting, Default::default()),
             max_run_arena_capacity_bytes: 0,
             max_elements: 0,
         }

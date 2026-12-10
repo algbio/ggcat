@@ -159,7 +159,7 @@ fn flush_packets(
         m: M,
         first_extra_bucket: 0,
     };
-    let mut queue = FlushQueue::new();
+    let mut queue = FlushQueue::new(Default::default());
     let mut builder = queue::block::PacketQueueBlockBuilder::new(K, M);
     let mut counts = CollectedCounts::default();
     for (packet, inputs) in packets.iter().enumerate() {

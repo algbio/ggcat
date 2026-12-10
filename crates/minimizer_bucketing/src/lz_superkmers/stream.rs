@@ -11,6 +11,7 @@ use super::deferred::CountingFilesConfig;
 use super::files::SuperkmerFileWriter;
 use super::lanes::PacketStaging;
 use super::pairing::FinishedStream;
+use super::queue::QueuePool;
 use super::queue::block::{PacketQueueBlock, PacketQueueBlockBuilder};
 use super::queue_file::{QueueChunkFiles, read_chunk_blocks, read_queue_file_packet};
 use io::simd::{CopyDestination, LzPacketInfo};
@@ -71,6 +72,8 @@ pub struct LzStreamRegistry {
     /// The streams ended, waiting for their pairing (by the thread that ends each, right after
     /// its commit).
     finished_streams: Mutex<Vec<FinishedStream>>,
+    /// The streams' flushed queues, for the next streams.
+    queue_pool: Arc<QueuePool>,
     stats: stats::StreamRegistryStats,
 }
 
@@ -83,6 +86,7 @@ impl LzStreamRegistry {
             files_config,
             queue_file_chunk_packets: *config::LZ_QUEUE_FILE_CHUNK_PACKETS,
             finished_streams: Mutex::default(),
+            queue_pool: Arc::default(),
             stats: stats::StreamRegistryStats::default(),
         }
     }
@@ -101,7 +105,11 @@ impl LzStreamRegistry {
         (streams.entry(stream_id))
             .or_insert_with(|| {
                 Arc::new(CountingStream {
-                    lz_queue: Mutex::new(StreamQueue::new(stream_id, self.counting_params)),
+                    lz_queue: Mutex::new(StreamQueue::new(
+                        stream_id,
+                        self.counting_params,
+                        self.queue_pool.clone(),
+                    )),
                     superkmer_file: SuperkmerFileWriter::new(&files.folder, stream_id),
                     queue_files: QueueChunkFiles::new(
                         &files.folder,

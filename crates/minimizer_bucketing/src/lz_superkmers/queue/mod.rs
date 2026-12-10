@@ -53,7 +53,7 @@ use arena::{RunArena, RunMembers};
 use block::PacketQueueBlock;
 use flush::FlushBuffers;
 use rank::RankBitset;
-use std::cell::RefCell;
+use parking_lot::Mutex;
 
 /// A superkmer pushed: `[start_base, start_base + base_len)` in stream bases, its local index among
 /// its packet's held superkmers (`0, 1, 2, ...` in stream order), and whether its first and last
@@ -320,10 +320,43 @@ pub struct Queue {
     flush_buffers: Option<FlushBuffers>,
 }
 
-thread_local! {
-    /// The queue the last stream flushed on this thread left (see [`Queue::return_to_pool`]): the
-    /// next stream's, its buffers' capacities kept.
-    static POOLED_QUEUE: RefCell<Option<Queue>> = const { RefCell::new(None) };
+/// The flushed queues of a run, kept for its next streams, their buffers' capacities kept (no
+/// growth copies, no page faults), shared by the compute threads. A new stream takes the largest
+/// (the fewest growths); the pool holds at most as many queues as were live at once, and is freed
+/// with its owner (the run's stream registry). One per-thread pool held 16 queues of the largest
+/// streams' size on tar100, 0.4 GiB more peak RSS than this one (2026-12-09).
+#[derive(Default)]
+pub struct QueuePool {
+    queues: Mutex<Vec<Queue>>,
+}
+
+impl QueuePool {
+    /// An empty queue of superkmers of `k`-mers and `m`-mers: the largest pooled one, cleared, or
+    /// a new one.
+    pub fn take(&self, k: usize, m: usize) -> Queue {
+        let taken = {
+            let mut queues = self.queues.lock();
+            let largest = (0..queues.len()).max_by_key(|&at| queues[at].capacity_bytes());
+            largest.map(|at| queues.swap_remove(at))
+        };
+        match taken {
+            Some(mut queue) => {
+                queue.clear(k, m);
+                queue
+            }
+            None => Queue::new(k, m),
+        }
+    }
+
+    /// Keeps `queue`, flushed, for a next stream: its capacities stay reserved until then.
+    pub fn give(&self, queue: Queue) {
+        self.queues.lock().push(queue);
+    }
+
+    /// The bytes its queues reserve.
+    pub fn capacity_bytes(&self) -> usize {
+        self.queues.lock().iter().map(Queue::capacity_bytes).sum()
+    }
 }
 
 impl Queue {
@@ -339,34 +372,6 @@ impl Queue {
             collapse_active: Vec::new(),
             flush_buffers: None,
         }
-    }
-
-    /// An empty queue of superkmers of `k`-mers and `m`-mers: the one this thread's last flushed
-    /// stream left, cleared (its buffers grown already: no growth copies, no page faults), or a
-    /// new one.
-    pub fn pooled(k: usize, m: usize) -> Self {
-        match POOLED_QUEUE.with_borrow_mut(Option::take) {
-            Some(mut queue) => {
-                queue.clear(k, m);
-                queue
-            }
-            None => Self::new(k, m),
-        }
-    }
-
-    /// Leaves the queue, flushed, to this thread's next stream (see [`Self::pooled`]); of two, the
-    /// larger is kept. Its capacities stay reserved until then.
-    pub fn return_to_pool(self) {
-        POOLED_QUEUE.with_borrow_mut(|pooled| {
-            if pooled.as_ref().is_none_or(|p| p.capacity_bytes() < self.capacity_bytes()) {
-                *pooled = Some(self);
-            }
-        });
-    }
-
-    /// The bytes this thread's pooled queue reserves (see [`Self::return_to_pool`]).
-    pub fn pooled_capacity_bytes() -> usize {
-        POOLED_QUEUE.with_borrow(|pooled| pooled.as_ref().map_or(0, Queue::capacity_bytes))
     }
 
     /// Empty, as [`Self::new`] of `k` and `m`, its buffers' capacities kept.
