@@ -6,7 +6,10 @@ use colors::colors_manager::ColorsManager;
 use colors::{
     bundles::multifile_building::ColorBundleMultifileBuilding, non_colored::NonColoredManager,
 };
-use config::{KEEP_FILES, MEMORY_THRESHOLD_CLEAR_START_OFFSET, MINIMUM_GLOBAL_MEMORY};
+use config::{
+    KEEP_FILES, MEMORY_THRESHOLD_CLEAR_START_OFFSET, MINIMUM_CHUNKS_POOL_PER_THREAD,
+    MINIMUM_GLOBAL_MEMORY,
+};
 pub use ggcat_logging::MessageLevel;
 use ggcat_logging::{UnrecoverableErrorLogging, info, warn};
 use io::sequences_reader::SequencesReader;
@@ -222,8 +225,14 @@ impl GGCATInstance {
             (config.memory * (MemoryDataSize::OCTET_GIBIOCTET_FACTOR as f64)) as usize,
         );
 
+        // The chunk pool scales with the threads, while the memory limit stays the requested one
+        let chunks_pool_memory = MemoryDataSize::from_bytes(max(
+            requested_memory.as_bytes(),
+            MINIMUM_CHUNKS_POOL_PER_THREAD.as_bytes() * config.total_threads_count,
+        ));
+
         MemoryFs::init(
-            requested_memory,
+            chunks_pool_memory,
             *config::FLUSH_QUEUE_FACTOR * config.total_threads_count,
             max(1, config.total_threads_count / 4),
             8192,

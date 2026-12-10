@@ -9,7 +9,7 @@ edition = "2024"
 config = { package = "ggcat_config", path = "../config" }
 
 # Common libraries
-parallel-processor = "0.4.1"
+parallel-processor = "0.4.2"
 streaming-libdeflate-rs = "0.3.3"
 nightly-quirks = "0.1.5"
 

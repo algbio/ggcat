@@ -106,6 +106,11 @@ pub const TARGET_CHUNKS_PER_BUCKET: u64 = 16;
 // Used in another constant's initializer, and the memory slack for hash over-reads.
 pub const HASH_MAX_OVERREAD: usize = 16;
 
+// Minimum size of the temporary files chunk pool per thread. With too few chunks for the
+// threads' open files, the allocator keeps forcing flushes and waiting for free chunks.
+// Chunks are only touched when used, so this does not raise the memory usage by itself.
+pub const MINIMUM_CHUNKS_POOL_PER_THREAD: MemoryDataSize = MemoryDataSize::from_mebioctets(32);
+
 tunables! {
     pub const READ_INTERMEDIATE_CHUNKS_SIZE: usize = 1024 * 512 * 1;
 
@@ -386,7 +391,10 @@ pub fn lz_stream_soft_limits() -> (u64, u64, u64) {
         value => value,
     };
     (
-        pick(&LZ_STREAM_SOFT_PARSED_BASES_OVERRIDE, *LZ_STREAM_SOFT_PARSED_BASES),
+        pick(
+            &LZ_STREAM_SOFT_PARSED_BASES_OVERRIDE,
+            *LZ_STREAM_SOFT_PARSED_BASES,
+        ),
         pick(
             &LZ_STREAM_SOFT_QUEUE_ELEMENTS_OVERRIDE,
             *LZ_STREAM_SOFT_QUEUE_ELEMENTS,

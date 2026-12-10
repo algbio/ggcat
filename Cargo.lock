@@ -2122,9 +2122,9 @@ dependencies = [
 
 [[package]]
 name = "parallel-processor"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56f94d65bbe7bf5030e0dfb12f43f81a8fd252b9bcf783724dd33af686e4b32d"
+checksum = "b95b2a32b231dd1f74b574aaf554d3e076f71ab3b7eba1b311232e6f12bca15a"
 dependencies = [
  "arc-swap",
  "backtrace",
