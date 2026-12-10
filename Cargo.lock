@@ -1803,7 +1803,9 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "lz-copyback"
-version = "3.2.0"
+version = "3.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22442d1093653d552d0f9e63919b1416dc6bc6f18fcfab75eae0dd67acf3b43e"
 dependencies = [
  "crc32fast",
  "lzcb-lz4-sys",
@@ -1834,6 +1836,8 @@ dependencies = [
 [[package]]
 name = "lzcb-lz4-sys"
 version = "0.1.2+lz4-1.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d96cfe6ed750ec5d480ea28d4d394454202785e48be83ee8dd828a8b4c040c5c"
 dependencies = [
  "cc",
  "libc",
@@ -1842,6 +1846,8 @@ dependencies = [
 [[package]]
 name = "lzcb-lzma-sys"
 version = "0.3.1+xz.5.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44e4ae5507ef70b7d68cec91dc8b48fa0eaadd5bcdaebf240478153dda24da38"
 dependencies = [
  "cc",
  "libc",
@@ -1850,6 +1856,8 @@ dependencies = [
 [[package]]
 name = "lzcb-zstd-sys"
 version = "0.3.1+zstd.1.5.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63ffee201d908eeae7c162b4acadcda045f08ad0e2d3f928c47bf5476e657ad"
 dependencies = [
  "cc",
 ]

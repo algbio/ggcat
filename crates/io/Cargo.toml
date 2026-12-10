@@ -38,7 +38,7 @@ bitbound = "0.1.1"
 serde = "1.0.229"
 deko = "0.6.0"
 tar = { version = "0.4.46", default-features = false }
-lz-copyback = "3.0.1"
+lz-copyback = "3.2.1"
 crc32fast = "1.5"
 memchr = "2.8.3"
 maligned = "0.2.1"

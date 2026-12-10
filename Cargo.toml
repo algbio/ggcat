@@ -13,8 +13,7 @@
 # this branch builds a cdylib instead
 matchtigs = { git = "https://github.com/Guilucand/matchtigs.git", branch = "cdylib-fix" }
 
-# The in-place decoders, until lz-copyback 3.0.0 and its forks are published
-lz-copyback = { path = "libs-crates/lz_copyback" }
+# lz-copyback = { path = "libs-crates/lz_copyback" }
 
 [workspace]
 
