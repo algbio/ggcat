@@ -102,8 +102,8 @@ fn prefetch<T>(at: *const T) {
 
 /// The fewest elements a queue holds for a block's ranges to be collapsed in a batch (see
 /// [`Queue::push_block`]): below, its elements and index sit in the caches, and the batch's extra
-/// passes cost more than the misses they overlap (atb146 +10% push time ungated, salmonella038
-/// -14% gated here; queue replays, 2026-12-09).
+/// passes cost more than the misses they overlap (measured: ungated, a push took up to 10%
+/// longer; gated here, up to 14% less).
 #[cfg(not(test))]
 const RANGE_COLLAPSE_BATCH_MIN_ELEMENTS: usize = 1 << 18;
 /// In tests, every queue: their queues are small, and the batch must be exercised.
@@ -127,6 +127,53 @@ struct BatchedCollapse {
 /// between), at most `2^31 - 1`. The flush's requests rely on it: their deltas are 32 bits,
 /// checked in debug builds only (see `flush/request.rs`); the stream's cuts must keep below it.
 pub const MAX_STREAM_RANGES: u64 = (1 << 31) - 2;
+
+/// Checks that a counting stream within the hard thresholds `hard`, and the packets a cut may come
+/// late (see `io::simd::LzStreamLimits`), of at most `max_packet_bases` bases each, stays within
+/// the bounds of its queue:
+/// - its ranges, one per copy, [`MAX_STREAM_RANGES`];
+/// - its run arena, 4 GiB: the bound fed back on its bytes (see `io::simd::LzStreamFeedback`),
+///   a packet charged [`io::simd::LZ_ARENA_BYTES_PER_PARSED_BASE`] a parsed base until encoded,
+///   at least [`arena::MAX_BYTES_PER_SUPERKMER`] (a superkmer a parsed base at most, holding a
+///   k-mer at least);
+/// - its elements, `2^32`: its ranges, and its runs, each taking an arena byte at least;
+/// - its positions, [`io::simd::LZ_STREAM_MAX_BASES`]: its span, and one skip more, under
+///   `2^32` bases.
+///
+/// # Panics
+///
+/// If a bound does not hold.
+pub fn check_stream_limits(hard: &io::simd::LzStreamCounts, max_packet_bases: u64) {
+    let late = io::simd::LZ_STREAM_CUT_SLACK_PACKETS;
+    let per_base = io::simd::LZ_ARENA_BYTES_PER_PARSED_BASE;
+    let copies = hard.copies.saturating_add(late * io::simd::MAX_PACKET_DESTINATIONS as u64);
+    let arena_bytes = (hard.arena_bound).saturating_add(late * max_packet_bases * per_base);
+    let span_bases = (hard.span_bases)
+        .saturating_add(late * max_packet_bases)
+        .saturating_add(1 << 32);
+    assert!(
+        arena::MAX_BYTES_PER_SUPERKMER <= per_base,
+        "a parsed base charged {per_base} arena bytes, below a superkmer's {}",
+        arena::MAX_BYTES_PER_SUPERKMER
+    );
+    assert!(
+        copies <= MAX_STREAM_RANGES,
+        "{hard:?}: up to {copies} copies, past the {MAX_STREAM_RANGES} ranges of a queue"
+    );
+    assert!(
+        arena_bytes < 1 << 32,
+        "{hard:?}: a run arena of up to {arena_bytes} bytes, past 4 GiB"
+    );
+    assert!(
+        copies.saturating_add(arena_bytes) < 1 << 32,
+        "{hard:?}: up to {copies} copies and {arena_bytes} arena bytes, 2^32 queue elements"
+    );
+    assert!(
+        span_bases < io::simd::LZ_STREAM_MAX_BASES,
+        "{hard:?}: spans up to {span_bases} bases, past {}",
+        io::simd::LZ_STREAM_MAX_BASES
+    );
+}
 
 /// A pushed element, 16 bytes: `[position, position + length)` in k-mer coordinates (see the
 /// module's documentation), a range or a run of superkmers.
@@ -325,8 +372,8 @@ pub struct Queue {
 /// The flushed queues of a run, kept for its next streams, their buffers' capacities kept (no
 /// growth copies, no page faults), shared by the compute threads. A new stream takes the largest
 /// (the fewest growths); the pool holds at most as many queues as were live at once, and is freed
-/// with its owner (the run's stream registry). One per-thread pool held 16 queues of the largest
-/// streams' size on tar100, 0.4 GiB more peak RSS than this one (2026-12-09).
+/// with its owner (the run's stream registry). One pool per thread held 16 queues of the largest
+/// streams' size, 0.4 GiB more peak RSS than this one.
 #[derive(Default)]
 pub struct QueuePool {
     queues: Mutex<Vec<Queue>>,

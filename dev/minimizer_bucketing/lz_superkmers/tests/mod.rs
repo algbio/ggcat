@@ -21,6 +21,8 @@ fn packet_info(stream: u64, packet: u64, range: std::ops::Range<u64>, end: bool)
         stream_end: end,
         window: 0,
         cut: None,
+        feedback: None,
+        arena_charge: 0,
     }
 }
 

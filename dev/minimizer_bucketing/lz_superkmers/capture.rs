@@ -233,6 +233,8 @@ impl CapturedStream {
                     stream_end,
                     window,
                     cut: None,
+                    feedback: None,
+                    arena_charge: 0,
                 },
                 &staged,
                 &destinations,

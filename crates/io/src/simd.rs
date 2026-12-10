@@ -34,8 +34,9 @@ fn log_lz_stream_cuts(parser: &SequenceParser, tracker: &CopybackTracker) {
 /// What the reader hands out, from `simd-accel`: its sequences turn into io's `CompressedRead`
 /// with `.into()`.
 pub use simd_accel::sequence_buffer::{
-    CopyDestination, CutReason, LZ_STREAM_MAX_BASES, LzPacketInfo, LzStreamLimits, SequenceBuffer,
-    SequenceDescription, StreamCut,
+    CopyDestination, CutReason, LZ_ARENA_BYTES_PER_PARSED_BASE, LZ_STREAM_CUT_SLACK_PACKETS,
+    LZ_STREAM_MAX_BASES, LzPacketInfo, LzStreamCounts, LzStreamFeedback, LzStreamLimits,
+    SequenceBuffer, SequenceDescription, StreamCut,
 };
 /// How each source's parser is set up; also the parser's own defaults.
 pub use simd_accel::sequence_parser::{

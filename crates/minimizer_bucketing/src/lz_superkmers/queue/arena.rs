@@ -26,6 +26,10 @@
 //! one of each. The queue keeps its superkmers whole: none is cut or removed from a run once
 //! pushed.
 
+/// The most bytes a superkmer takes in the arena: its run's first local index (5), if it is a
+/// run's only superkmer, then an escape code (2), a step (4) and a length code (2).
+pub const MAX_BYTES_PER_SUPERKMER: u64 = 5 + 2 + 4 + 2;
+
 /// A superkmer of a run, decoded.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunMember {

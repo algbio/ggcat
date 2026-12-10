@@ -252,22 +252,48 @@ tunables! {
     /// the stream ends.
     #[min = 16]
     pub const LZ_QUEUE_FILE_CHUNK_PACKETS: u64 = 128;
-    /// The soft limits of a counting stream: once the bases of its packets' sequences reach the
-    /// first, or their skipped copies the second, the parser cuts it at the next hand-over or
-    /// stop, and the decoder stream goes on in a new counting stream, counted on its own (the
-    /// copies whose sources lie before the cut are parsed). `always` (the largest value) is no
-    /// limit. A hard limit on the bases a counting stream spans applies whatever these are.
-    /// 200,000 copies keep each queue small (tar100 peak RSS 4.8 GiB, 6.2 with no limit) at no
-    /// measurable time, 8% of the copies parsed for the cuts; lower limits cost time.
+    /// When the parser cuts a counting stream, at the next hand-over or stop, the decoder stream
+    /// going on in a new counting stream, counted on its own (the copies whose sources lie before
+    /// the cut are parsed): once its packets' skipped copies (`COPIES`), the bases of their
+    /// sequences (`PARSED_BASES`), the bases it spans, skips included (`SPAN_BASES`), or its queue
+    /// (`ARENA_*`, `QUEUE_ELEMENTS`) reach a hard threshold, or a soft one once it spans
+    /// [`LZ_STREAM_SOFT_MIN_WINDOWS`] LZ windows. The queue's counts are fed back by the threads
+    /// encoding its packets, late by the packets in flight (see `io::simd::LzStreamFeedback`).
+    /// `always` (the largest value) is none.
+    ///
+    /// Soft: the queue's arena bytes and its elements (the copies and the runs of superkmers).
+    /// The largest arenas measured took 14 MiB (their capacity), so the arena limit is a guard.
+    /// 400,000 elements against 510,000: the same graphs and counts, 0.3-0.4% fewer copies
+    /// skipped, 5-10% more superkmers held, the same time and peak RSS. The span: the queue's
+    /// rank bitset takes a bit per 256 k-mers spanned, about 9 MiB at `2^34` bases (140 MiB at
+    /// the hard `2^38`); the longest streams measured spanned 7 G bases.
+    #[min = 1]
+    pub const LZ_STREAM_SOFT_ARENA_BYTES: u64 = 24 << 20;
+    #[min = 1]
+    pub const LZ_STREAM_SOFT_QUEUE_ELEMENTS: u64 = 400_000;
+    #[min = 1]
+    pub const LZ_STREAM_SOFT_SPAN_BASES: u64 = 1 << 34;
     #[min = 1]
     pub const LZ_STREAM_SOFT_PARSED_BASES: u64 = u64::MAX;
-    #[min = 1]
-    pub const LZ_STREAM_SOFT_COPIES: u64 = 200_000;
     /// The LZ windows a counting stream spans at least before a soft limit cuts it: a cut loses
     /// about half a window's copies, so 8 bound the loss to about 6% of the copies, even where
-    /// 200,000 copies span a few windows only (salmonella: 2.7, 18% of the copies lost).
+    /// a soft limit is reached within a few windows (copies dense enough to reach 200,000 in 2.7
+    /// windows lost 18% of them).
     #[min = 0]
     pub const LZ_STREAM_SOFT_MIN_WINDOWS: u64 = 8;
+    /// Hard: whatever the span. Each keeps the stream's queue within bounds, with room for the
+    /// packets a cut comes late (checked as bucketing starts, see the queue's
+    /// `check_stream_limits`): the copies its ranges (`2^31 - 2`), the bound on its arena bytes
+    /// (the worst case of the packets in flight, the real bytes of the others) its run arena
+    /// (4 GiB), and with the copies its elements (`2^32`, a run taking an arena byte at least),
+    /// the span its positions (`2^39` bases). The arena's bound stays above the worst case of
+    /// every packet in flight: about 13 MB each.
+    #[min = 1]
+    pub const LZ_STREAM_HARD_COPIES: u64 = 1 << 30;
+    #[min = 1]
+    pub const LZ_STREAM_HARD_ARENA_BOUND: u64 = 1 << 31;
+    #[min = 1]
+    pub const LZ_STREAM_HARD_SPAN_BASES: u64 = 1 << 38;
 }
 
 /// Checks that the tunables that bound one another are in order. Each listed value must be at
@@ -340,15 +366,15 @@ pub static PREFER_MEMORY: AtomicBool = AtomicBool::new(false);
 /// Whether the next builds read their inputs whole, ignoring their LZ copies.
 pub static LZ_OFF: AtomicBool = AtomicBool::new(false);
 /// For the next builds, the soft limits of a counting stream in place of
-/// [`LZ_STREAM_SOFT_PARSED_BASES`] and [`LZ_STREAM_SOFT_COPIES`], which are read once per
-/// process: 0 is no override.
+/// [`LZ_STREAM_SOFT_PARSED_BASES`] and [`LZ_STREAM_SOFT_QUEUE_ELEMENTS`], which are read once
+/// per process: 0 is no override.
 pub static LZ_STREAM_SOFT_PARSED_BASES_OVERRIDE: AtomicU64 = AtomicU64::new(0);
-pub static LZ_STREAM_SOFT_COPIES_OVERRIDE: AtomicU64 = AtomicU64::new(0);
+pub static LZ_STREAM_SOFT_QUEUE_ELEMENTS_OVERRIDE: AtomicU64 = AtomicU64::new(0);
 /// For the next builds, [`LZ_STREAM_SOFT_MIN_WINDOWS`] in its place: `u64::MAX` is no override,
 /// as 0 windows is a value.
 pub static LZ_STREAM_SOFT_MIN_WINDOWS_OVERRIDE: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// The soft limits of a counting stream, parsed bases, copies, then the windows it spans at
+/// The soft limits of a counting stream, parsed bases, queue elements, then the windows it spans at
 /// least before they cut it: the overrides if set, else the tunables.
 pub fn lz_stream_soft_limits() -> (u64, u64, u64) {
     let pick = |over: &AtomicU64, tunable: u64| match over.load(Ordering::Relaxed) {
@@ -361,7 +387,10 @@ pub fn lz_stream_soft_limits() -> (u64, u64, u64) {
     };
     (
         pick(&LZ_STREAM_SOFT_PARSED_BASES_OVERRIDE, *LZ_STREAM_SOFT_PARSED_BASES),
-        pick(&LZ_STREAM_SOFT_COPIES_OVERRIDE, *LZ_STREAM_SOFT_COPIES),
+        pick(
+            &LZ_STREAM_SOFT_QUEUE_ELEMENTS_OVERRIDE,
+            *LZ_STREAM_SOFT_QUEUE_ELEMENTS,
+        ),
         min_windows,
     )
 }

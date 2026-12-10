@@ -9,8 +9,10 @@
 use super::*;
 use crate::copyback_tracker::sources::SourceRangeBuilder;
 use crate::sequence_buffer::{
-    CutReason, LzPacketInfo, LzStreamLimits, StreamCut, next_lz_stream_id,
+    CutReason, LzPacketInfo, LzStreamCounts, LzStreamFeedback, LzStreamLimits, StreamCut,
+    next_lz_stream_id,
 };
+use std::sync::Arc;
 
 /// What the writer keeps to stamp the packets of a stream with LZ copies being counted: each
 /// buffer of a tracked input, handed over, gets its [`LzPacketInfo`] and the base coordinate of
@@ -31,10 +33,12 @@ pub(super) struct PacketStamps {
     /// The current counting stream's base 0, as a base of the decoder stream.
     origin_base: u64,
     /// When to cut, and the current counting stream's packets so far: the bases of their
-    /// sequences and their copies (its span is the front, see [`BufferWriter::cut_due`]).
+    /// sequences and their copies (its span is the front, see [`BufferWriter::stop_cut_due`]),
+    /// and its queue as fed back, which its packets share.
     limits: LzStreamLimits,
     parsed_bases: u64,
     copies: u64,
+    feedback: Arc<LzStreamFeedback>,
     /// The cuts taken in the decoder stream, soft then hard.
     pub(super) cuts: [u64; 2],
     /// The next packet's index among the stream's.
@@ -66,6 +70,7 @@ impl PacketStamps {
             limits,
             parsed_bases: 0,
             copies: 0,
+            feedback: Arc::default(),
             cuts: [0; 2],
             next_packet: 0,
             cut: 0,
@@ -90,17 +95,22 @@ impl PacketStamps {
             stream_end,
             window: self.window,
             cut: self.next_cut.take(),
+            feedback: Some(self.feedback.clone()),
+            arena_charge: 0,
         };
         self.next_packet += 1;
         self.cut = front;
         info
     }
 
-    /// Counts the packet `buffer` in the current counting stream, for its soft limits.
-    fn count_packet(&mut self, buffer: &SequenceBuffer) {
+    /// Counts the packet `buffer`, stamped, in the current counting stream, for its limits: its
+    /// arena's worst case charged to the feedback, the charge on its stamp.
+    fn count_packet(&mut self, buffer: &mut SequenceBuffer) {
         let bases: usize = buffer.sequences.iter().map(|seq| seq.bases_len).sum();
         self.parsed_bases += bases as u64;
         self.copies += buffer.copy_destinations.len() as u64;
+        let stamp = buffer.lz.as_mut().expect("a packet counted unstamped");
+        stamp.arena_charge = self.feedback.charge(bases as u64);
     }
 
     /// Whether the current counting stream, spanning `span` bases, is to be cut, and for which
@@ -108,10 +118,18 @@ impl PacketStamps {
     /// asks (bases taken for bytes: the window counts the newlines and headers too).
     fn cut_due(&self, span: u64) -> Option<CutReason> {
         let limits = &self.limits;
-        if span >= limits.hard_span_bases {
+        let (arena_bound, arena_bytes, runs) = self.feedback.load();
+        let counts = LzStreamCounts {
+            copies: self.copies,
+            parsed_bases: self.parsed_bases,
+            span_bases: span,
+            arena_bound,
+            arena_bytes,
+            queue_elements: self.copies + runs,
+        };
+        if counts.reaches(&limits.hard) {
             Some(CutReason::Hard)
-        } else if (self.parsed_bases >= limits.soft_parsed_bases
-            || self.copies >= limits.soft_copies)
+        } else if counts.reaches(&limits.soft)
             && span >= limits.soft_min_windows.saturating_mul(self.window)
         {
             Some(CutReason::Soft)
@@ -134,6 +152,7 @@ impl PacketStamps {
         self.cut = 0;
         self.parsed_bases = 0;
         self.copies = 0;
+        self.feedback = Arc::default();
         self.no_cut_before = self.no_cut_before.saturating_sub(origin);
         self.cuts[reason as usize] += 1;
     }
@@ -770,7 +789,7 @@ impl BufferWriter {
             // base 0 at the first base the next packet can repeat: completed by the hand-over
             // (see `complete_cut`). Not inside a skip's region, nor at a stop whose skip is
             // prepared already.
-            packets.count_packet(&self.buffer);
+            packets.count_packet(&mut self.buffer);
             if !self.cuts_blocked
                 && self.front_base >= packets.no_cut_before
                 && let Some(reason) = packets.cut_due(self.front_base)

@@ -245,6 +245,9 @@ pub fn read_queue_file_packet(
             window,
             // Used only where the packet is cut, see `LzStreamRegistry::write_and_commit`.
             cut: None,
+            // Credited where the packet is cut, see `CutPacket::cut`.
+            feedback: None,
+            arena_charge: 0,
         },
         queue_block,
     }

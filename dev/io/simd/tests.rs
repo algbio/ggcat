@@ -16,7 +16,7 @@ fn settings(lz_mode: LzMode) -> ParserSettings {
         copybacks_min_len: 16,
         copy_margin: lz_mode.copy_margin(31, 15),
         packet_lane_count: 0,
-        lz_stream_limits: crate::simd::LzStreamLimits::hard_only(),
+        lz_stream_limits: crate::simd::LzStreamLimits::unlimited(),
     }
 }
 
@@ -718,50 +718,103 @@ fn cut_inputs() -> Vec<(&'static str, Vec<u8>, Vec<Vec<u8>>, u64)> {
 #[test]
 fn cut_counting_streams_keep_their_kmers_and_their_sources() {
     let directory = directory("cuts");
+    let none = LzStreamCounts::UNLIMITED;
+    let soft = |soft| LzStreamLimits {
+        soft,
+        ..LzStreamLimits::unlimited()
+    };
+    let hard = |hard| LzStreamLimits {
+        hard,
+        ..LzStreamLimits::unlimited()
+    };
     let limits = [
         (
             "parsed bases",
-            LzStreamLimits {
-                soft_parsed_bases: 5_000,
-                ..LzStreamLimits::hard_only()
-            },
+            soft(LzStreamCounts {
+                parsed_bases: 5_000,
+                ..none
+            }),
         ),
         (
             "copies",
-            LzStreamLimits {
-                soft_copies: 40,
-                ..LzStreamLimits::hard_only()
-            },
+            soft(LzStreamCounts {
+                copies: 40,
+                ..none
+            }),
         ),
         (
             "span",
-            LzStreamLimits {
-                hard_span_bases: 50_000,
-                ..LzStreamLimits::hard_only()
-            },
+            hard(LzStreamCounts {
+                span_bases: 50_000,
+                ..none
+            }),
+        ),
+        (
+            "soft span",
+            soft(LzStreamCounts {
+                span_bases: 50_000,
+                ..none
+            }),
+        ),
+        // With no thread encoding the packets, the queue's feedback is the parser's own: the
+        // arena's bound the worst case of the bases parsed, the elements the copies.
+        (
+            "hard arena bound",
+            hard(LzStreamCounts {
+                arena_bound: 5_000 * LZ_ARENA_BYTES_PER_PARSED_BASE,
+                ..none
+            }),
+        ),
+        (
+            "queue elements",
+            soft(LzStreamCounts {
+                queue_elements: 40,
+                ..none
+            }),
+        ),
+        (
+            "hard copies",
+            hard(LzStreamCounts {
+                copies: 40,
+                ..none
+            }),
         ),
         // A few windows' worth: copies across the cuts are trimmed, not only parsed.
         (
             "wide",
-            LzStreamLimits {
-                soft_parsed_bases: 60_000,
-                ..LzStreamLimits::hard_only()
-            },
+            soft(LzStreamCounts {
+                parsed_bases: 60_000,
+                ..none
+            }),
         ),
         // The copies limit, guarded by a window's span: the inputs are shorter than their
-        // window, so no soft cut.
+        // window, so no soft cut. A hard limit cuts there all the same.
         (
             "guarded",
             LzStreamLimits {
-                soft_copies: 40,
                 soft_min_windows: 1,
-                ..LzStreamLimits::hard_only()
+                ..soft(LzStreamCounts {
+                    copies: 40,
+                    ..none
+                })
+            },
+        ),
+        (
+            "guarded hard",
+            LzStreamLimits {
+                soft_min_windows: 1,
+                ..hard(LzStreamCounts {
+                    copies: 40,
+                    ..none
+                })
             },
         ),
     ];
     let margin = split_settings(LzMode::SkipAndCount).copy_margin as usize;
+    let max_packet_bases = split_settings(LzMode::SkipAndCount).max_packet_bases().unwrap();
     let (mut cuts, mut hard_cuts, mut carried, mut destinations) = (0, 0, 0, 0);
     let mut guarded_soft_cuts = 0;
+    let mut hard_cuts_by_limit = std::collections::HashMap::<&str, usize>::new();
     for (name, encoded, texts, bases) in cut_inputs() {
         let path = directory.join(name);
         std::fs::write(&path, encoded).unwrap();
@@ -799,6 +852,20 @@ fn cut_counting_streams_keep_their_kmers_and_their_sources() {
                             longest_skip = longest_skip.max(copy.bases as u64);
                         }
                     }
+                    // One feedback for the counting stream's packets, each charged its bases.
+                    let feedback = &marker.feedback;
+                    assert!(feedback.is_some(), "{at}: no feedback");
+                    for packet in &stream.packets {
+                        let lz = packet.lz.as_ref().unwrap();
+                        assert!(lz.feedback == *feedback, "{at}: another stream's feedback");
+                        let bases: usize = packet.sequences.iter().map(|(_, c)| c.len()).sum();
+                        let charge = bases as u64 * LZ_ARENA_BYTES_PER_PARSED_BASE;
+                        assert_eq!(lz.arena_charge, charge, "{at}: packet {}", lz.packet);
+                    }
+                    if let Some(next) = decoder.get(index + 1) {
+                        let next_marker = next.packets.last().unwrap().lz.as_ref().unwrap();
+                        assert!(next_marker.feedback != *feedback, "{at}: feedback shared");
+                    }
                     if index + 1 < decoder.len() {
                         let span = marker.base_range.end;
                         if decoder[index + 1].cut.unwrap().reason == CutReason::Soft {
@@ -806,12 +873,33 @@ fn cut_counting_streams_keep_their_kmers_and_their_sources() {
                             assert!(span >= guard, "{at}: a soft cut at {span}, before {guard}");
                             guarded_soft_cuts += (limits.soft_min_windows > 0) as usize;
                         }
-                        let bound = limits.hard_span_bases + 4 * 4096 * 2 + 2 * longest_skip;
+                        // Past a hard threshold by the slack at most.
+                        let late = LZ_STREAM_CUT_SLACK_PACKETS;
+                        let bound = (limits.hard.span_bases)
+                            .saturating_add(late * max_packet_bases + longest_skip);
                         assert!(span < bound, "{at}: spans {span}");
+                        let copies: usize =
+                            stream.packets.iter().map(|p| p.destinations.len()).sum();
+                        let bound = (limits.hard.copies)
+                            .saturating_add(late * MAX_PACKET_DESTINATIONS as u64);
+                        assert!((copies as u64) < bound, "{at}: {copies} copies");
+                        let parsed: usize = (stream.packets.iter())
+                            .flat_map(|packet| &packet.sequences)
+                            .map(|(_, codes)| codes.len())
+                            .sum();
+                        let bound = (limits.hard.parsed_bases)
+                            .saturating_add(late * max_packet_bases);
+                        assert!((parsed as u64) < bound, "{at}: {parsed} parsed bases");
+                        let charged = parsed as u64 * LZ_ARENA_BYTES_PER_PARSED_BASE;
+                        let bound = (limits.hard.arena_bound)
+                            .saturating_add(late * max_packet_bases * LZ_ARENA_BYTES_PER_PARSED_BASE);
+                        assert!(charged < bound, "{at}: {charged} arena bytes charged");
                     }
                     if let Some(cut) = stream.cut {
                         cuts += 1;
                         hard_cuts += (cut.reason == CutReason::Hard) as usize;
+                        *hard_cuts_by_limit.entry(limit_name).or_default() +=
+                            (cut.reason == CutReason::Hard) as usize;
                         let first = stream.packets[0].sequences.first();
                         carried +=
                             first.is_some_and(|(start, _)| start.unwrap() < stream.floor) as usize;
@@ -842,6 +930,10 @@ fn cut_counting_streams_keep_their_kmers_and_their_sources() {
     }
     assert!(cuts > 30, "{cuts} cuts");
     assert!(hard_cuts > 5, "{hard_cuts} hard cuts");
+    for limit in ["span", "hard arena bound", "hard copies", "guarded hard"] {
+        let cuts = hard_cuts_by_limit.get(limit).copied().unwrap_or(0);
+        assert!(cuts > 0, "{limit}: {cuts} hard cuts");
+    }
     assert_eq!(guarded_soft_cuts, 0, "soft cuts within a window");
     assert!(
         carried > 5,
@@ -901,8 +993,11 @@ fn a_copy_trimmed_by_the_floor_past_a_buffer_is_parsed_whole() {
     );
     let settings = ParserSettings {
         lz_stream_limits: LzStreamLimits {
-            soft_parsed_bases: 30_000,
-            ..LzStreamLimits::hard_only()
+            soft: LzStreamCounts {
+                parsed_bases: 30_000,
+                ..LzStreamCounts::UNLIMITED
+            },
+            ..LzStreamLimits::unlimited()
         },
         ..split_settings(LzMode::SkipAndCount)
     };

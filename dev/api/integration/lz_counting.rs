@@ -8,8 +8,8 @@
 //! log must show the cuts.
 
 use ggcat_api::debug::{
-    DEBUG_LZ_STREAM_SOFT_COPIES, DEBUG_LZ_STREAM_SOFT_MIN_WINDOWS,
-    DEBUG_LZ_STREAM_SOFT_PARSED_BASES,
+    DEBUG_LZ_STREAM_SOFT_MIN_WINDOWS, DEBUG_LZ_STREAM_SOFT_PARSED_BASES,
+    DEBUG_LZ_STREAM_SOFT_QUEUE_ELEMENTS,
 };
 use ggcat_api::{ExtraElaboration, GGCATConfig, GGCATInstance, GeneralSequenceBlockData};
 use std::collections::HashMap;
@@ -342,7 +342,7 @@ fn skipped_copies_change_no_unitig_and_no_count() {
                 // Small enough to cut each decoder stream several times.
                 let limits = [
                     ("parsed", &DEBUG_LZ_STREAM_SOFT_PARSED_BASES, 30_000),
-                    ("copies", &DEBUG_LZ_STREAM_SOFT_COPIES, 60),
+                    ("elements", &DEBUG_LZ_STREAM_SOFT_QUEUE_ELEMENTS, 60),
                 ];
                 for (limit, override_value, value) in limits {
                     let at = format!("{at}, soft {limit} limit {value}");

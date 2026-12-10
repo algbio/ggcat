@@ -3,6 +3,7 @@
 
 use crate::compressed_read::SimdCompressedRead;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use utils::dna_sequence::{DnaSequence, DnaSequencesFileType};
 
@@ -11,12 +12,11 @@ use utils::dna_sequence::{DnaSequence, DnaSequencesFileType};
 /// positions.
 pub const LZ_STREAM_MAX_BASES: u64 = 1 << 39;
 
-/// The span at which the parser cuts a counting stream whatever its soft limits (see
-/// [`LzStreamLimits`]). Checked at every hand-over and every stop, so a stream goes past it by
-/// at most one skip, under 2^32 bases, and one buffer: the slack below keeps that well inside
-/// [`LZ_STREAM_MAX_BASES`].
-pub const LZ_STREAM_HARD_SPAN_BASES: u64 = 1 << 38;
-const _: () = assert!(LZ_STREAM_HARD_SPAN_BASES + (1 << 32) + (1 << 36) < LZ_STREAM_MAX_BASES);
+/// How many packets a counting stream may go past a hard threshold (see [`LzStreamLimits`]): the
+/// counters are checked at every hand-over and every stop, and a cut found due is taken at the
+/// next hand-over or stop outside a skip's region, one or two packets later; four allowed. The
+/// span may go past by one skip more, under `2^32` bases.
+pub const LZ_STREAM_CUT_SLACK_PACKETS: u64 = 4;
 
 /// The next counting stream id, unique in the process.
 static NEXT_LZ_STREAM: AtomicU64 = AtomicU64::new(0);
@@ -27,10 +27,111 @@ pub fn next_lz_stream_id() -> u64 {
     NEXT_LZ_STREAM.fetch_add(1, Ordering::Relaxed)
 }
 
+/// The most bytes a parsed base may cost in its stream's queue arena, as charged on each packet
+/// until its queue input is encoded (see [`LzStreamFeedback`]): a packet holds at most one
+/// superkmer a base, and a superkmer takes at most this many arena bytes (checked against the
+/// queue's own bound as bucketing starts).
+pub const LZ_ARENA_BYTES_PER_PARSED_BASE: u64 = 13;
+
+/// What the parser cuts a counting stream on (see [`LzStreamLimits`]): its packets' skipped
+/// copies, the bases of their sequences (parsed), the bases it spans (the skipped ones and the
+/// bytes that are not ACGT included), and its queue as fed back (see [`LzStreamFeedback`]): the
+/// bound on its arena bytes, its arena bytes, and its elements (the copies, and the runs fed
+/// back). As thresholds, `u64::MAX` is none.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LzStreamCounts {
+    pub copies: u64,
+    pub parsed_bases: u64,
+    pub span_bases: u64,
+    pub arena_bound: u64,
+    pub arena_bytes: u64,
+    pub queue_elements: u64,
+}
+
+impl LzStreamCounts {
+    /// Thresholds never reached.
+    pub const UNLIMITED: Self = Self {
+        copies: u64::MAX,
+        parsed_bases: u64::MAX,
+        span_bases: u64::MAX,
+        arena_bound: u64::MAX,
+        arena_bytes: u64::MAX,
+        queue_elements: u64::MAX,
+    };
+
+    /// Whether any of the counts reaches its threshold in `thresholds`.
+    pub fn reaches(&self, thresholds: &Self) -> bool {
+        self.copies >= thresholds.copies
+            || self.parsed_bases >= thresholds.parsed_bases
+            || self.span_bases >= thresholds.span_bases
+            || self.arena_bound >= thresholds.arena_bound
+            || self.arena_bytes >= thresholds.arena_bytes
+            || self.queue_elements >= thresholds.queue_elements
+    }
+}
+
+/// What the threads encoding a counting stream's queue inputs tell the parser of its queue, for
+/// its limits: shared by the stream's packets (see [`LzPacketInfo::feedback`]).
+///
+/// The parser charges each packet's worst case to `arena_bound` as it hands it over
+/// ([`LZ_ARENA_BYTES_PER_PARSED_BASE`] a parsed base); the thread encoding its queue input takes
+/// the charge back for the real bytes ([`Self::credit`]). `arena_bound` is then always at least
+/// the stream's arena bytes, those of the packets in flight included, which makes it a hard
+/// limit's; `arena_bytes` and `runs` count only the packets encoded, late by those in flight,
+/// fit for the soft limits.
+#[derive(Debug, Default)]
+pub struct LzStreamFeedback {
+    arena_bound: AtomicU64,
+    arena_bytes: AtomicU64,
+    runs: AtomicU64,
+}
+
+impl LzStreamFeedback {
+    /// Charges `parsed_bases` bases' worst case to the bound: the charge, for the packet's stamp.
+    pub(crate) fn charge(&self, parsed_bases: u64) -> u64 {
+        let charge = parsed_bases * LZ_ARENA_BYTES_PER_PARSED_BASE;
+        self.arena_bound.fetch_add(charge, Ordering::Relaxed);
+        charge
+    }
+
+    /// A packet charged `charge` (its stamp's [`LzPacketInfo::arena_charge`]) has its queue input
+    /// encoded: `arena_bytes` arena bytes in `runs` runs. At most its charge, by
+    /// [`LZ_ARENA_BYTES_PER_PARSED_BASE`].
+    pub fn credit(&self, charge: u64, arena_bytes: u64, runs: u64) {
+        assert!(
+            arena_bytes <= charge,
+            "a packet's queue input of {arena_bytes} arena bytes, past its charge {charge}"
+        );
+        self.arena_bound
+            .fetch_sub(charge - arena_bytes, Ordering::Relaxed);
+        self.arena_bytes.fetch_add(arena_bytes, Ordering::Relaxed);
+        self.runs.fetch_add(runs, Ordering::Relaxed);
+    }
+
+    /// The bound on the stream's arena bytes, its arena bytes and its runs, as fed back so far.
+    pub(crate) fn load(&self) -> (u64, u64, u64) {
+        (
+            self.arena_bound.load(Ordering::Relaxed),
+            self.arena_bytes.load(Ordering::Relaxed),
+            self.runs.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// One counting stream's feedback is equal to itself only: its packets share it.
+impl PartialEq for LzStreamFeedback {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for LzStreamFeedback {}
+
 /// When the parser cuts a counting stream, starting a new one in the same decoder stream: at the
-/// first hand-over or stop where its span reaches `hard_span_bases`, or the bases of its packets'
-/// sequences reach `soft_parsed_bases`, or their copies `soft_copies`, once it spans
-/// `soft_min_windows` times the stream's LZ window. `u64::MAX` is no limit.
+/// first hand-over or stop where one of its counts reaches its `hard` threshold, or its `soft` one
+/// once the stream spans `soft_min_windows` times its LZ window. A stream goes past a hard
+/// threshold by [`LZ_STREAM_CUT_SLACK_PACKETS`] packets at most (and one skip, for the span): the
+/// hard thresholds keep its queue within its bounds, the soft ones choose where to cut.
 ///
 /// A cut costs the copies after it whose sources lie before it, which reach back one window at
 /// most: about half a window's copies were lost at each cut measured. Spanning `soft_min_windows`
@@ -38,31 +139,20 @@ pub fn next_lz_stream_id() -> u64 {
 /// dense they are, which the soft limits alone do not bound.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct LzStreamLimits {
-    pub hard_span_bases: u64,
-    pub soft_parsed_bases: u64,
-    pub soft_copies: u64,
+    pub soft: LzStreamCounts,
+    pub hard: LzStreamCounts,
     pub soft_min_windows: u64,
 }
 
 impl LzStreamLimits {
-    /// The soft limits given, the hard one at [`LZ_STREAM_HARD_SPAN_BASES`].
-    pub const fn production(
-        soft_parsed_bases: u64,
-        soft_copies: u64,
-        soft_min_windows: u64,
-    ) -> Self {
+    /// No threshold, the soft ones applying at any span once set (tests: ggcat's bucketing sets
+    /// hard thresholds its queue holds).
+    pub const fn unlimited() -> Self {
         Self {
-            hard_span_bases: LZ_STREAM_HARD_SPAN_BASES,
-            soft_parsed_bases,
-            soft_copies,
-            soft_min_windows,
+            soft: LzStreamCounts::UNLIMITED,
+            hard: LzStreamCounts::UNLIMITED,
+            soft_min_windows: 0,
         }
-    }
-
-    /// No soft limit, the hard one at [`LZ_STREAM_HARD_SPAN_BASES`]: a soft limit set on it
-    /// applies at any span.
-    pub const fn hard_only() -> Self {
-        Self::production(u64::MAX, u64::MAX, 0)
     }
 }
 
@@ -109,6 +199,12 @@ pub struct LzPacketInfo {
     /// On the first packet of a counting stream a cut started: the one it continues, and where;
     /// `None` on any other packet.
     pub cut: Option<StreamCut>,
+    /// Its stream's queue as fed back (see [`LzStreamFeedback`]), shared by the stream's packets:
+    /// `None` on packets read back or made by tests.
+    pub feedback: Option<Arc<LzStreamFeedback>>,
+    /// The worst case of its queue input's arena bytes, charged to `feedback`: to credit back
+    /// once encoded. 0 with no `feedback`.
+    pub arena_charge: u64,
 }
 
 /// A copy the parser skipped: see [`SequenceBuffer::copy_destinations`].

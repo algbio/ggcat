@@ -40,7 +40,9 @@ use io::concurrent::temp_reads::extra_data::{
     SequenceExtraDataCombiner, SequenceExtraDataConsecutiveCompression, TempBuffer,
 };
 use io::sequences_stream::{GenericSequencesStream, SequenceInfo};
-use io::simd::{DEFAULT_IDENT_CAPACITY, LzMode, LzStreamLimits, ParserSettings, SequenceBuffer};
+use io::simd::{
+    DEFAULT_IDENT_CAPACITY, LzMode, LzStreamCounts, LzStreamLimits, ParserSettings, SequenceBuffer,
+};
 use parallel_processor::buckets::writers::compressed_binary_writer::{
     CompressedBinaryWriter, CompressionLevelInfo, EncoderMemoryUsage,
 };
@@ -1012,6 +1014,28 @@ impl<
 //     }
 // }
 
+/// When the parser cuts the counting streams (see `config::LZ_STREAM_SOFT_ARENA_BYTES`): the
+/// tunables, the soft thresholds overridden where a test set them.
+fn config_lz_stream_limits() -> LzStreamLimits {
+    let (parsed_bases, queue_elements, soft_min_windows) = config::lz_stream_soft_limits();
+    LzStreamLimits {
+        soft: LzStreamCounts {
+            parsed_bases,
+            span_bases: *config::LZ_STREAM_SOFT_SPAN_BASES,
+            arena_bytes: *config::LZ_STREAM_SOFT_ARENA_BYTES,
+            queue_elements,
+            ..LzStreamCounts::UNLIMITED
+        },
+        hard: LzStreamCounts {
+            copies: *config::LZ_STREAM_HARD_COPIES,
+            span_bases: *config::LZ_STREAM_HARD_SPAN_BASES,
+            arena_bound: *config::LZ_STREAM_HARD_ARENA_BOUND,
+            ..LzStreamCounts::UNLIMITED
+        },
+        soft_min_windows,
+    }
+}
+
 impl GenericMinimizerBucketing {
     pub fn do_bucketing<
         SingleData: SequenceExtraDataConsecutiveCompression + Sync + Send + Copy + 'static,
@@ -1183,10 +1207,7 @@ impl GenericMinimizerBucketing {
                 copy_margin: lz_mode.copy_margin(k, m),
                 // Only the packets of counted streams place them.
                 packet_lane_count: hashes::simd::SIMD_LANES,
-                lz_stream_limits: {
-                    let (parsed_bases, copies, min_windows) = config::lz_stream_soft_limits();
-                    LzStreamLimits::production(parsed_bases, copies, min_windows)
-                },
+                lz_stream_limits: config_lz_stream_limits(),
             },
             counting_streams: lz_streams,
             compactions: CompactionQueue::new(
@@ -1198,6 +1219,17 @@ impl GenericMinimizerBucketing {
             read_threads_count,
             forward_only,
         });
+
+        if lz_mode == LzMode::SkipAndCount {
+            // The hard thresholds keep each counting stream's queue within its bounds.
+            let settings = &global_context.parser_settings;
+            let max_packet_bases = (settings.max_packet_bases())
+                .expect("counting copies needs the records too long for a buffer split");
+            lz_superkmers::queue::check_stream_limits(
+                &settings.lz_stream_limits.hard,
+                max_packet_bases,
+            );
+        }
 
         {
             // Counting the skipped copies needs their superkmers held.

@@ -40,6 +40,16 @@ impl PacketQueueBlock {
         self.range_count
     }
 
+    /// Its runs of superkmers.
+    pub fn run_count(&self) -> u32 {
+        self.elements.len() as u32 - self.range_count
+    }
+
+    /// The bytes its runs take in the arena.
+    pub fn arena_byte_len(&self) -> usize {
+        self.arena_bytes.len()
+    }
+
     /// The first bases of its first and last superkmers, if any.
     pub fn superkmer_start_bases(&self) -> Option<(u64, u64)> {
         self.superkmer_start_bases

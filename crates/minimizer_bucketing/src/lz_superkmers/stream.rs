@@ -39,7 +39,8 @@ pub struct CutPacket {
 
 impl CutPacket {
     /// The packet `packet_info` as cut: its held superkmers and the edges of its skipped copies
-    /// `staging`, the copies `destinations`, its queue input encoded by `builder`.
+    /// `staging`, the copies `destinations`, its queue input encoded by `builder`, and fed back to
+    /// the parser for its stream's limits (see `io::simd::LzStreamFeedback`).
     pub fn cut(
         packet_info: LzPacketInfo,
         staging: &PacketStaging,
@@ -47,6 +48,13 @@ impl CutPacket {
         builder: &mut PacketQueueBlockBuilder,
     ) -> Self {
         let queue_block = build_queue_block(builder, packet_info.packet, staging, destinations);
+        if let Some(feedback) = &packet_info.feedback {
+            feedback.credit(
+                packet_info.arena_charge,
+                queue_block.arena_byte_len() as u64,
+                queue_block.run_count() as u64,
+            );
+        }
         Self {
             packet_info,
             queue_block,

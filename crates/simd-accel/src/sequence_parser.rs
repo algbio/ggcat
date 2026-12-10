@@ -515,6 +515,14 @@ pub struct ParserSettings {
 }
 
 impl ParserSettings {
+    /// The most bases a packet holds: a buffer's room, [`Self::bases_capacity`] bytes and two
+    /// blocks, 4 bases a byte, doubled as a margin. None with no copyback: a record too long for
+    /// the buffer is not split, it grows the buffer.
+    pub fn max_packet_bases(&self) -> Option<u64> {
+        let room_bytes = self.bases_capacity + 2 * (BLOCK_SIZE / 4);
+        self.copyback_size.map(|_| 2 * 4 * room_bytes as u64)
+    }
+
     /// A parser of these settings on `kernel`, which this CPU has to support.
     pub fn parser(&self, kernel: MaskKernel) -> SequenceParser {
         let parser = SequenceParser::with_kernel(

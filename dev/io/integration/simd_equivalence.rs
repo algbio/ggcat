@@ -104,7 +104,7 @@ const SETTINGS: ParserSettings = ParserSettings {
     copybacks_min_len: 0,
     copy_margin: 0,
     packet_lane_count: 0,
-    lz_stream_limits: ggcat_io::simd::LzStreamLimits::hard_only(),
+    lz_stream_limits: ggcat_io::simd::LzStreamLimits::unlimited(),
 };
 
 /// The runs of the SIMD reader, which hands them out as they are.

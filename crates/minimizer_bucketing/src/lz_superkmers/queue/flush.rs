@@ -78,7 +78,7 @@ impl RequestBuckets {
         self.entered = VecDeque::new();
         self.sort_scratch.clear();
         // The ring's buckets are freed, not kept: kept from flush to flush, each would grow to
-        // the largest fill it ever took (queue replays, 2026-12-09).
+        // the largest fill it ever took.
         self.ring_buckets.iter_mut().for_each(|bucket| *bucket = Vec::new());
         self.spare_buckets = Vec::new();
     }
@@ -291,7 +291,7 @@ const RADIX_MAX_WINDOW_HALF_BITS: u32 = 2 * RADIX_DIGIT_BITS;
 /// position: an LSD radix sort on their offset, two digits of `RADIX_DIGIT_BITS`, through
 /// `scratch`. One read counts both digits (into `counts`, a histogram each), then a pass per digit
 /// scatters; a pass whose digit is the same for all is skipped. (Written for two digits: a loop
-/// over a pass count cost the sort its gain in the queue replays, 2026-12-09.)
+/// over a pass count cost the sort its gain.)
 fn radix_sort_by_half_in_window(
     requests: &mut Vec<Request>,
     scratch: &mut Vec<Request>,
@@ -432,7 +432,7 @@ impl FlushWalk<'_> {
 /// How many bits a window of the flush's request buckets spans, in half units: `2^22` k-mers. At
 /// most a request's offset bits and the sort's two digits. Smaller windows send fewer of the
 /// walk's requests to the heap (those landing in an entered window), larger ones sort fewer
-/// buckets: 2^22 and 2^23 half units were the fastest (queue replays, 2026-12-09).
+/// buckets: 2^22 and 2^23 half units were the fastest measured.
 pub const WINDOW_HALF_BITS: u32 = 23;
 const _: () = assert!(
     WINDOW_HALF_BITS >= 17

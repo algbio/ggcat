@@ -187,9 +187,9 @@ impl RankBitset {
 
     /// [`Self::rank`] of a `pos` whose group and window [`Self::prefetch_rank`] asked for: counted
     /// in a mixed window by [`popcount_below_by_prefix`], whose fewer instructions pay where the
-    /// window is in cache (the push's batched collapse: push -4% / -9% on atb146 /
-    /// salmonella038), while in the flush's lookups (since replaced by its ordered walk) it cost
-    /// +7-10% of the flush (queue replays, 2026-12-09), through the code LLVM made around it.
+    /// window is in cache (the push's batched collapse: the push 4-9% faster), while in the
+    /// flush's lookups (since replaced by its ordered walk) it cost 7-10% of the flush, through
+    /// the code LLVM made around it.
     #[inline(always)]
     pub fn rank_prefetched(&self, pos: u64) -> u64 {
         debug_assert!(pos <= self.len, "rank past the end");
